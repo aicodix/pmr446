@@ -56,6 +56,14 @@ so it is taken out there, as a mean over about 16 blocks. Not the bin of each bl
 as it is: the stations leak a little into it, with another phase every block, and
 taking that out would leave a carrier for the channel beside a strong one.
 
+The DC also changes, and not by the tuner. With the gain low, for a radio nearby,
+the noise is only an eighth of a step of the 8 bits, so nearly all samples are one of
+two values, and their mean is not where the middle is. A strong station covers all
+the values, and the mean is right. In a recording of an R820T at 14.4 dB, the middle
+was at 127.40 all the time, but the mean at 127.20 without the station. The mean over
+16 blocks takes 0.2 s to follow, and so a closed channel does not open as long as
+half of its carrier or more is what is left in the bin of the DC.
+
 ### Pictures
 
 A pixel of the RF spectrum is the power of 40 bins, weighted by the response of a

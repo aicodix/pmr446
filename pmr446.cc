@@ -672,6 +672,9 @@ struct Channel
 	int gain;
 	// of the block now
 	float power_now, carrier_now, noise_now, error;
+	// what is left of the DC in there, and for how many blocks it kept it closed
+	float dc_now;
+	int dc_blocks;
 	// smoothed, for the page
 	float power, carrier, offset_hz;
 	// where this channel sits between left and right
@@ -800,8 +803,21 @@ void channel_block(int c)
 	ch.carrier_now = min(sqrt(max(2.f * power * power - square, 0.f)), power);
 		// no better than 60 dB, and never zero
 	ch.noise_now = max(power - ch.carrier_now, 1e-6f * power) + 1e-20f;
+	ch.dc_now = abs(bin) <= IF_EDGE ? norm(channel_response[IF_EDGE - bin] * front_freq[0]) : 0.f;
 	ch.power = DSP::lerp(ch.power, power, 0.3f);
 	ch.carrier = DSP::lerp(ch.carrier, ch.carrier_now, 0.3f);
+}
+
+// The DC changes when a strong station comes or goes while the gain is low: the
+// noise alone is less than a step of the ADC then, and rounding it moves its mean.
+// Until the mean of remove_dc() is there, the rest of it is not a station.
+static const int DC_BLOCKS = 24;
+
+bool channel_dc(Channel &ch)
+{
+	bool dc = 2.f * ch.dc_now > ch.carrier_now;
+	ch.dc_blocks = dc ? min(ch.dc_blocks + 1, DC_BLOCKS + 1) : 0;
+	return dc && ch.dc_blocks <= DC_BLOCKS;
 }
 
 bool channel_stray(int c)
@@ -831,6 +847,8 @@ void channel_squelch(int c)
 			ch.offset = DSP::lerp(ch.offset, mean, 1.f / ch.count);
 		}
 	} else {
+		if (squelch_open > 0.f && channel_dc(ch))
+			carrier = 0.f;
 		ch.good = carrier >= squelch_open * noise ? ch.good + 1 : 0;
 		if (ch.good >= OPEN_BLOCKS) {
 			ch.open = true;

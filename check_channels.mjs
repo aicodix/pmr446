@@ -223,6 +223,12 @@ parts.push(() => {
 	const r = run({ seconds: 2, noise: -40, dc: 0.05, shift: 0 });
 	check("DC between channels 8 and 9 opens neither", r.infos.every(i => i.every(c => !c.open)),
 		[8, 9].map(c => opened(r, c)).join(" and ") + " blocks of " + r.blocks);
+		// the gain so low that the noise is an eighth of a step, and a strong one comes and goes:
+		// rounding alone moves the DC by 0.2 steps, as measured with a dongle
+	const s = run({ seconds: 2.5, noise: -57.3, dc: -0.102 / 128, shift: 0, signals: [
+		{ channel: 6, level: -6, off: -430, tones: [[1000, 1500]], from: 0.8, to: 1.7 }] });
+	check("nor when the DC changes with a strong one", opened(s, 6) > 60 && [...Array(16).keys()].every(c => c == 5 || !opened(s, c + 1)),
+		[...Array(16).keys()].map(c => opened(s, c + 1)).join(" "));
 	const q = run({ seconds: 2, noise: -50, dc: 0.05, shift: 0, setup: only(9), signals: [
 		{ channel: 8, level: -10, tones: [[700, 1500]] },
 		{ channel: 9, level: -40, tones: [[1000, 1500]] }] });
