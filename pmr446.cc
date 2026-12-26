@@ -1102,7 +1102,7 @@ void change_irate(int rate)
 		channels[c].left = DSP::UnitCircle<float>::cos(n, 8 * CHANNELS);
 		channels[c].right = DSP::UnitCircle<float>::sin(n, 8 * CHANNELS);
 	}
-	change_squelch(10);
+	change_squelch(3);
 }
 
 void change_orate(int rate)

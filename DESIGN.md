@@ -70,8 +70,8 @@ is `C² + 4CN + 2N²`, so `C² = 2 mean(p)² - mean(p²)`. That needs neither th
 nor the noise floor, a strong station that raises the noise does not open the
 other channels, and what is said makes no difference.
 
-- Two good blocks open a channel. With noise alone, the made up signals never
-  opened one, even at 6 dB.
+- Two good blocks open a channel. The default is 3 dB, as weak radios need it, and
+  noise alone opened none in 135 s, not even at 1 dB.
 - Three bad ones in a row, 3 dB lower, close it, so a short fade does not.
 - The audio waits three blocks, 41 ms. So the blocks that opened it are played,
   and the three bad ones are not: no burst of noise at the end.

@@ -70,7 +70,7 @@ on a computer or an Android device.
 </fieldset>
 <fieldset>
 <legend>Squelch</legend>
-<input type="range" id="squelch" autocomplete="off" min="0" max="30" step="1" value="10" oninput="change_squelch()" title="how many dB the carrier must be above the noise in its channel to open it, and 3 dB less to close it, or always open">
+<input type="range" id="squelch" autocomplete="off" min="0" max="30" step="1" value="3" oninput="change_squelch()" title="how many dB the carrier must be above the noise in its channel to open it, and 3 dB less to close it, or always open">
 <span id="squelch-value" class="level"></span>
 </fieldset>
 <fieldset>
@@ -500,7 +500,7 @@ function load_settings() {
 
 	// what is kept, and the defaults for the rest
 function apply_settings() {
-	document.getElementById("squelch").value = settings.squelch != undefined ? settings.squelch : 10;
+	document.getElementById("squelch").value = settings.squelch != undefined ? settings.squelch : 3;
 	document.getElementById("mix").value = settings.mix != undefined ? settings.mix : 1;
 	document.getElementById("spread").checked = settings.spread != undefined ? settings.spread : true;
 	change_squelch();

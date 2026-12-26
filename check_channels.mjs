@@ -123,8 +123,8 @@ const only = channel => m => { m.change_spread(0); m.change_channels(1 << (chann
 const opened = (r, c) => r.infos.filter(i => i[c - 1].open).length;
 
 {
-	const r = run({ seconds: 10, setup: m => m.change_squelch(6) });
-	check("noise alone opens nothing, even at 6 dB", r.infos.every(i => i.every(c => !c.open)), "");
+	const r = run({ seconds: 10, setup: m => m.change_squelch(3) });
+	check("noise alone opens nothing, at 3 dB", r.infos.every(i => i.every(c => !c.open)), "");
 	check("and is silent", power(r.left(0, 10)) == 0, power(r.left(0, 10)));
 	check("faster than the dongle", r.time < 5000, (r.time / 100).toFixed(1) + "% of a core");
 	check("as many samples as the time", Math.abs(r.samples - r.blocks * 32768 / rate * 48000) < 1000, r.samples);
