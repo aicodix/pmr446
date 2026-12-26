@@ -46,6 +46,14 @@ A channel is taken from the closest bin, up to 29 Hz off, which is only a small 
 after the demodulator. A shift by one bin turns by 8/10 per hop, so `turn` counts
 tenths of a turn, and the oscillator goes on without a jump.
 
+### DC
+
+The DC of the dongle is a carrier to the squelch, and less than one step of the
+ADC opens a channel, or two when it is on their border. All of it is in one bin,
+so it is taken out there, as a mean over about 16 blocks. Not the bin of each block
+as it is: the stations leak a little into it, with another phase every block, and
+taking that out would leave a carrier for the channel beside a strong one.
+
 ### Pictures
 
 A pixel of the RF spectrum is the power of 40 bins, weighted by the response of a

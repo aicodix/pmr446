@@ -930,6 +930,21 @@ void draw_band()
 	curve(band, band_dB, dB_min, dB_max, 0xff000000 | draw_color);
 }
 
+// The DC of the dongle would open the channel it is in, or both beside the border
+// it is on, and less than one step of the ADC is enough. All of it is in one bin,
+// so that is where it goes out. A mean over about 16 blocks, a running one at
+// first: what the stations leak into that bin has another phase every block and
+// must stay, as taking it out would leave a carrier of its own there.
+cmplx front_dc;
+int front_dc_count;
+
+void remove_dc()
+{
+	front_dc_count = min(front_dc_count + 1, 16);
+	front_dc = DSP::lerp(front_dc, front_freq[0], 1.f / front_dc_count);
+	front_freq[0] -= front_dc;
+}
+
 void process_input()
 {
 	for (int i = 0; i < OVERLAP; ++i)
@@ -937,6 +952,7 @@ void process_input()
 	for (int i = 0; i < INPUT; ++i)
 		front_hist[OVERLAP + i] = convert(buffer + 2 * i);
 	front_fwd(front_freq, front_hist);
+	remove_dc();
 		// the RF spectrum first, to see whether the dongle moved, before the channels
 	measure_spectrum();
 	detect_moves();

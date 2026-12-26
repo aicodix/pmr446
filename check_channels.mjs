@@ -59,9 +59,9 @@ const turns = hz => Math.round(hz / rate * 4294967296) | 0;
 /*
 Runs seconds of signals through a fresh module, each
 { channel: 1 to 16, level: dBFS, off: Hz, tones: [[Hz, deviation], ..], from: s, to: s }
-with noise: dBFS over all of the 2.4 MHz, and each(module, block) before each block.
+with noise: dBFS over all of the 2.4 MHz, dc: part of full scale, and each(module, block) before each block.
 */
-function run({ seconds, signals = [], noise = -40, shift = 437500, orate = 48000, setup = () => {}, each = () => {} }) {
+function run({ seconds, signals = [], noise = -40, dc = 0, shift = 437500, orate = 48000, setup = () => {}, each = () => {} }) {
 	const m = new WebAssembly.Instance(wasm).exports;
 	m.__wasm_call_ctors();
 	m._start();
@@ -97,8 +97,8 @@ function run({ seconds, signals = [], noise = -40, shift = 437500, orate = 48000
 		}
 		let n = Math.floor(random() * gauss.length);
 		for (let i = 0; i < length; ++i, n += 2) {
-			input[2 * i] = Math.min(Math.max(Math.round(127.5 + 128 * (re[i] + sigma * gauss[n % gauss.length])), 0), 255);
-			input[2 * i + 1] = Math.min(Math.max(Math.round(127.5 + 128 * (im[i] + sigma * gauss[(n + 1) % gauss.length])), 0), 255);
+			input[2 * i] = Math.min(Math.max(Math.round(127.5 + 128 * (dc + re[i] + sigma * gauss[n % gauss.length])), 0), 255);
+			input[2 * i + 1] = Math.min(Math.max(Math.round(127.5 + 128 * (dc + im[i] + sigma * gauss[(n + 1) % gauss.length])), 0), 255);
 		}
 		const start = performance.now();
 		m.process_input();
@@ -209,6 +209,17 @@ for (const orate of [48000, 44100]) {
 		each: (m, b) => m.set_shift(437500 + (b % 20 < 10 ? 0 : 500)) });
 	const a = r.left(0.4, 1.4);
 	check("no drop when the bins change", sinad(a, 1000) > 20, sinad(a, 1000).toFixed(1) + " dB SINAD");
+}
+{
+		// the dongle in the middle of the band, its DC on the border of channels 8 and 9
+	const r = run({ seconds: 2, noise: -40, dc: 0.05, shift: 0 });
+	check("DC between channels 8 and 9 opens neither", r.infos.every(i => i.every(c => !c.open)),
+		[8, 9].map(c => opened(r, c)).join(" and ") + " blocks of " + r.blocks);
+	const q = run({ seconds: 2, noise: -50, dc: 0.05, shift: 0, setup: only(9), signals: [
+		{ channel: 8, level: -10, tones: [[700, 1500]] },
+		{ channel: 9, level: -40, tones: [[1000, 1500]] }] });
+	const a = q.left(0.5, 1.9);
+	check("and is not heard in 9, 30 dB below 8", sinad(a, 1000) > 20, sinad(a, 1000).toFixed(1) + " dB SINAD");
 }
 
 console.log(passed + " passed, " + failed + " failed");
