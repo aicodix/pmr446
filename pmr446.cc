@@ -936,12 +936,13 @@ void draw_band()
 // first: what the stations leak into that bin has another phase every block and
 // must stay, as taking it out would leave a carrier of its own there.
 cmplx front_dc;
-int front_dc_count;
+// the first block begins with an overlap of nothing, so the second starts over
+int front_dc_count = -1;
 
 void remove_dc()
 {
 	front_dc_count = min(front_dc_count + 1, 16);
-	front_dc = DSP::lerp(front_dc, front_freq[0], 1.f / front_dc_count);
+	front_dc = DSP::lerp(front_dc, front_freq[0], 1.f / max(front_dc_count, 1));
 	front_freq[0] -= front_dc;
 }
 
