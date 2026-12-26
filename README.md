@@ -17,6 +17,12 @@ Supported tuners: Elonics E4000 and Rafael Micro R820T.
   open one follows.
 - The squelch is in dB of the carrier over the noise in the channel, so it does
   not depend on the gain. At zero all channels are open.
+- The tone (CTCSS) or code (DCS) a radio sends under the voice is on the card, and
+  a channel can be set to hear only one of them, or all but one. It is heard 0.4 s
+  later then, as it takes that long to know, and so nothing of the beginning is
+  lost. Radios with a "privacy code" send one, and often a whole group has the same.
+- DCS has two names for the same code: D047I is D023N here. If your radio says
+  D023N and here it is D047N, its N and I are the other way around.
 
 ## The gain
 

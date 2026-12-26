@@ -63,6 +63,15 @@ __attribute__((visibility("default")))
 void change_spread(int);
 
 __attribute__((visibility("default")))
+void change_tone(int, int, int);
+
+__attribute__((visibility("default")))
+int tone_count();
+
+__attribute__((visibility("default")))
+int *tone_pointer();
+
+__attribute__((visibility("default")))
 int channel_count();
 
 __attribute__((visibility("default")))

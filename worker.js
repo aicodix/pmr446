@@ -51,6 +51,7 @@ const ready = WebAssembly.instantiateStreaming(fetch("pmr446.wasm" + version, {c
 		wasm._start();
 		wasm.change_irate(sample_rate);
 		input = new Uint8Array(wasm.memory.buffer, wasm.input_pointer(), 2 * wasm.input_length());
+		post("tones", Array.from(new Int32Array(wasm.memory.buffer, wasm.tone_pointer(), wasm.tone_count())));
 	});
 
 function init(value) {
@@ -112,8 +113,8 @@ function post_channels() {
 	const values = wasm.channel_values();
 	const all = new Float32Array(wasm.memory.buffer, wasm.channel_pointer(), wasm.channel_count() * values);
 	post("channels", Array.from({length: wasm.channel_count()}, (_, i) => {
-		const [open, heard, snr, level, off] = all.subarray(i * values);
-		return { open: !!open, heard: !!heard, snr: snr, level: level, off: off };
+		const [open, heard, snr, level, off, tone] = all.subarray(i * values);
+		return { open: !!open, heard: !!heard, snr: snr, level: level, off: off, tone: tone };
 	}));
 }
 
@@ -445,6 +446,7 @@ const handlers = {
 	record: record_iq,
 	squelch: v => wasm.change_squelch(v),
 	channels: v => wasm.change_channels(v),
+	tone: v => wasm.change_tone(v.channel, v.filter, v.tone),
 	mix: v => wasm.change_mix(v),
 	spread: v => wasm.change_spread(v),
 	color: v => wasm.change_color(v),

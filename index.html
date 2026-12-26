@@ -27,6 +27,8 @@
 .channel.open .bar i { background: #2e9e4f; }
 .channel .bar u { position: absolute; top: -3px; bottom: -3px; width: 2px; background: currentColor; }
 .channel .num { min-width: 3.6em; text-align: right; }
+.channel select { font-size: smaller; }
+.channel .tone { flex: 1; text-align: right; font-size: smaller; }
 .channel button { font-size: smaller; }
 .channel button.align { min-width: 6em; }
 #no-webusb { color: #c00000; }
@@ -102,7 +104,7 @@ on a computer or an Android device.
 <legend>Display</legend>
 <button id="rainbow-toggle" onclick="toggle_rainbow();">toggle rainbow</button>
 <button id="background-toggle" onclick="toggle_background();">toggle background</button>
-<button onclick="reset_settings()" title="everything as on the first visit: gain, squelch, what to listen to, where the dongle is, its ppm, and the pictures">reset to defaults</button>
+<button onclick="reset_settings()" title="everything as on the first visit: gain, squelch, what to listen to, the tones, where the dongle is, its ppm, and the pictures">reset to defaults</button>
 </fieldset>
 </div>
 <div id="channels"></div>
@@ -196,6 +198,9 @@ function on_message(e) {
 		rf_centre.textContent = (dongle_freq / 1e6).toFixed(3) + " MHz";
 		break;
 	}
+	case "tones":
+		init_tones(msg.value);
+		break;
 	case "channels":
 		show_channels(msg.value);
 		break;
@@ -296,7 +301,7 @@ function element(tag, name, parent) {
 
 for (let i = 0; i < CHANNELS; ++i) {
 	const box = element("div", "channel", document.getElementById("channels"));
-	const top = element("div", "", box), middle = element("div", "", box), bottom = element("div", "", box);
+	const top = element("div", "", box), middle = element("div", "", box), bottom = element("div", "", box), tones = element("div", "", box);
 	element("b", "", top).textContent = i + 1;
 	element("span", "freq", top).textContent = (channel_freq(i) / 1e6).toFixed(5) + " MHz";
 	const label = element("label", "", top);
@@ -314,7 +319,20 @@ for (let i = 0; i < CHANNELS; ++i) {
 	bar.title = "the carrier above the noise in the channel, and the squelch as a line";
 	const card = { box: box, hear: hear, fill: element("i", "", bar), mark: element("u", "", bar),
 		snr: element("span", "num", middle), last: element("span", "last", bottom),
-		align: element("button", "align", bottom), since: null, until: null, off: null };
+		align: element("button", "align", bottom), since: null, until: null, off: null,
+		filter: element("select", "", tones), wanted: element("select", "", tones), tone: element("span", "tone", tones), seen: null };
+	card.filter.autocomplete = card.wanted.autocomplete = "off";
+	["any tone", "only", "not"].forEach((text, i) => card.filter.add(new Option(text, i)));
+	card.filter.title = "what to hear by the tone or code under the voice: anything, only one of them, or all but one. The channel is heard 0.4 s later then, as it takes that long to know it";
+	card.filter.onchange = () => {
+			// most likely it is about the last one
+		if (card.seen != null && settings.tones[i][0] == 0)
+			card.wanted.value = card.seen;
+		filter_tone(i, Number(card.filter.value), Number(card.wanted.value));
+	};
+	card.wanted.title = "the tone, CTCSS, or the code, DCS";
+	card.wanted.onchange = () => filter_tone(i, Number(card.filter.value), Number(card.wanted.value));
+	card.tone.title = "the tone or code of the last one on this channel";
 	card.align.title = "how far the carrier is off: click to correct the crystal of the dongle so that this one is right. Radios are off themselves, by up to 1 kHz";
 	card.align.style.visibility = "hidden";
 	card.align.onclick = () => align(i);
@@ -334,7 +352,7 @@ function duration(ms) {
 function show_channels(list) {
 	const now = performance.now();
 	cards.forEach((card, i) => {
-		const c = list ? list[i] : { open: false, heard: false, snr: 0, level: -200, off: 0 };
+		const c = list ? list[i] : { open: false, heard: false, snr: 0, level: -200, off: 0, tone: -1 };
 		card.box.classList.toggle("open", c.open);
 		card.box.classList.toggle("heard", c.heard);
 		if (c.open && card.since == null)
@@ -350,6 +368,9 @@ function show_channels(list) {
 			set_text(card.align, (c.off >= 0 ? "+" : "") + khz + " kHz");
 			card.align.style.visibility = "";
 		}
+		if (c.open && c.tone >= 0)
+			card.seen = c.tone;
+		set_text(card.tone, card.seen != null ? tone_name(card.seen) : "");
 		const snr = Math.min(Math.max(c.snr, 0), METER);
 		card.fill.style.width = 100 * snr / METER + "%";
 		set_text(card.snr, list ? Math.round(snr) + " dB" : "");
@@ -366,6 +387,33 @@ function listen_to(mask) {
 	});
 	send("channels", mask);
 	save_settings({ channels: mask });
+}
+
+// The tones the module knows: tenths of a Hz for CTCSS, DCS and the code for DCS,
+// and zero for none. An inverted code is the same as another one that is not, so
+// those with an I are not in the list.
+const DCS = 10000;
+
+function tone_name(tone) {
+	return tone == 0 ? "no tone" : tone < DCS ? (tone / 10).toFixed(1) + " Hz" :
+		"D" + (tone - DCS).toString(8).padStart(3, "0") + "N";
+}
+
+function init_tones(list) {
+	cards.forEach((card, i) => {
+		for (const tone of [0, ...list])
+			card.wanted.add(new Option(tone_name(tone), tone));
+		filter_tone(i, ...settings.tones[i]);
+	});
+}
+
+function filter_tone(i, filter, tone) {
+	const card = cards[i];
+	card.filter.value = filter;
+	card.wanted.value = tone;
+	card.wanted.hidden = filter == 0;
+	send("tone", { channel: i, filter: filter, tone: tone });
+	save_settings({ tones: settings.tones.map((old, k) => k == i ? [filter, tone] : old) });
 }
 
 function change_squelch() {
@@ -506,6 +554,9 @@ function apply_settings() {
 	change_squelch();
 	change_mix();
 	change_spread();
+	if (!settings.tones)
+		settings.tones = cards.map(() => [0, 0]);
+	settings.tones.forEach(([filter, tone], i) => filter_tone(i, filter, tone));
 	listen_to(settings.channels != undefined ? settings.channels : ALL);
 	change_ppm(settings.ppm != undefined ? settings.ppm : 0);
 	dongle_freq = settings.dongle || BAND;

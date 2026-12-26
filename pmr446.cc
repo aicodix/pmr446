@@ -607,9 +607,34 @@ void measure_spectrum()
 // The last sidebands of a strong station reach over the edge of the channels beside
 // it, and a single one of them is as constant as a carrier. But it is much weaker
 // than the station and off towards it, and that together does not open a channel.
-static const int OPEN_BLOCKS = 2, CLOSE_BLOCKS = 3, DELAY = 3, BLOCKS = DELAY + 1;
+static const int OPEN_BLOCKS = 2, CLOSE_BLOCKS = 3, DELAY = 3;
 static_assert(CLOSE_BLOCKS <= DELAY && OPEN_BLOCKS <= DELAY, "too late to take the blocks back");
 static const int DEVIATION = 2500;
+
+// Under the voice, a radio can send a tone, CTCSS, or a code, DCS, so that others
+// open only for that one. Here every open channel looks for them, in what is left
+// of its audio below 300 Hz, at a 32nd of the rate: 16 samples a block.
+//
+// It takes TONE_WINDOW blocks to tell, 273 ms, the same answer SURE_BLOCKS times,
+// and after TONE_DELAY blocks without one there is none. So a channel with a filter
+// for the tone plays that much later, and nothing of the beginning is lost.
+static const int TONE_DECIMATE = 32, TONE_BLOCK = CHANNEL / TONE_DECIMATE;
+static const int TONE_WINDOW = 20, TONE_SAMPLES = TONE_WINDOW * TONE_BLOCK;
+static const int TONE_DELAY = 32, BLOCKS = TONE_DELAY + 1;
+// flat enough up to 240 Hz, and it takes two blocks before the one now
+static const int TONE_TAPS = 1025, TONE_CUTOFF = 290;
+// a voice can hum like a tone for a moment, but not without wavering, so the
+// frequency must stay within STEADY Hz, and changing the answer takes longer
+static const int SURE_BLOCKS = 5, CHANGE_BLOCKS = 20;
+static constexpr float STEADY = 0.2f;
+// how long to remember the answer without a tone or without a carrier, 0.5 s
+static const int LOST_BLOCKS = 36;
+static_assert(TONE_WINDOW / 2 + CHANGE_BLOCKS < TONE_DELAY, "too late to change it");
+static_assert(TONE_WINDOW + SURE_BLOCKS < TONE_DELAY, "too late to know the tone");
+// tenths of a Hz for CTCSS, DCS_BASE and the code for DCS
+static const int TONE_UNKNOWN = -1, TONE_NONE = 0, DCS_BASE = 10000;
+enum { TONE_ANY, TONE_ONLY, TONE_NOT };
+
 // 25 dB weaker, and off by the full deviation
 static constexpr float STRAY_POWER = 316.f, STRAY_OFFSET = 1.f;
 struct Channel
@@ -621,8 +646,23 @@ struct Channel
 	int good, bad;
 	// the last blocks, the oldest is the next to play
 	float audio[BLOCKS][CHANNEL];
-	float mean[BLOCKS];
+	float mean[BLOCKS], offsets[BLOCKS];
 	bool voice[BLOCKS];
+	// the audio below the voice, and the tone in each block as known by now
+	float low[TONE_WINDOW][TONE_BLOCK];
+	int low_pos;
+	int tone[BLOCKS];
+	// the answer now, the one that may follow it, how often in a row it came,
+	// and for how many blocks none came
+	int tone_now, tone_next, tone_sure, tone_lost;
+	// the frequency it began with, zero for DCS
+	float tone_hz;
+	// whether it is from before the channel closed the last time
+	bool tone_old;
+	// blocks since the channel opened or closed
+	int since;
+	// which tone to listen to, and the delay for it
+	int filter, wanted, delay;
 	// how far the carrier is off, as part of the deviation: a running mean at first
 	float offset;
 	int count;
@@ -648,8 +688,8 @@ bool spread = true;
 int held = -1;
 static const int FADE = CHANNEL / 2;
 // for the page: open, heard, dB of the carrier over the noise, dB of a full
-// scale tone, and Hz the carrier is off
-static const int VALUES = 5;
+// scale tone, Hz the carrier is off, and the tone
+static const int VALUES = 6;
 float channel_info[CHANNELS][VALUES];
 
 // Voice from 300 Hz to 3 kHz, the subtones of CTCSS up to 254 Hz 60 dB down, and the
@@ -775,6 +815,7 @@ bool channel_stray(int c)
 void channel_squelch(int c)
 {
 	Channel &ch = channels[c];
+	bool was_open = ch.open;
 	float mean = ch.mean[block_pos];
 	float carrier = squelch_open > 0.f && channel_stray(c) ? 0.f : ch.carrier_now, noise = ch.noise_now;
 	ch.voice[block_pos] = ch.open;
@@ -804,6 +845,299 @@ void channel_squelch(int c)
 	}
 	if (ch.open)
 		ch.offset_hz = DEVIATION * ch.offset + ch.error;
+	ch.offsets[block_pos] = ch.offset;
+	if (ch.open != was_open)
+		ch.since = ch.open ? OPEN_BLOCKS : 0;
+	else if (ch.since < 1000)
+		++ch.since;
+}
+
+float tone_filter[TONE_TAPS];
+float tone_window[TONE_SAMPLES];
+// 1.14 Hz per bin, by padding with zeros
+static const int TONE_BINS = 1024;
+DSP::FastFourierTransform<TONE_BINS, cmplx, -1> tone_fwd;
+cmplx tone_time[TONE_BINS], tone_freq[TONE_BINS];
+float tone_rate;
+// from the peak of a tone to its amplitude, and from there to all of its power
+float tone_scale, tone_shape;
+
+static const int CTCSS_TONES = 50, DCS_CODES = 104;
+const short ctcss_tones[CTCSS_TONES] = {
+	670, 693, 719, 744, 770, 797, 825, 854, 885, 915,
+	948, 974, 1000, 1035, 1072, 1109, 1148, 1188, 1230, 1273,
+	1318, 1365, 1413, 1462, 1514, 1567, 1598, 1622, 1655, 1679,
+	1713, 1738, 1773, 1799, 1835, 1862, 1899, 1928, 1966, 1995,
+	2035, 2065, 2107, 2181, 2257, 2291, 2336, 2418, 2503, 2541
+};
+const short dcs_codes[DCS_CODES] = {
+	023, 025, 026, 031, 032, 036, 043, 047, 051, 053, 054, 065, 071,
+	072, 073, 074, 0114, 0115, 0116, 0122, 0125, 0131, 0132, 0134, 0143, 0145,
+	0152, 0155, 0156, 0162, 0165, 0172, 0174, 0205, 0212, 0223, 0225, 0226, 0243,
+	0244, 0245, 0246, 0251, 0252, 0255, 0261, 0263, 0265, 0266, 0271, 0274, 0306,
+	0311, 0315, 0325, 0331, 0332, 0343, 0346, 0351, 0356, 0364, 0365, 0371, 0411,
+	0412, 0413, 0423, 0431, 0432, 0445, 0446, 0452, 0454, 0455, 0462, 0464, 0465,
+	0466, 0503, 0506, 0516, 0523, 0526, 0532, 0546, 0565, 0606, 0612, 0624, 0627,
+	0631, 0632, 0654, 0662, 0664, 0703, 0712, 0723, 0731, 0732, 0734, 0743, 0754
+};
+int dcs_words[DCS_CODES];
+int tone_list[CTCSS_TONES + DCS_CODES];
+
+// nine bits of code, the three of the marker, and eleven of the Golay code after
+// them, the lowest bit goes out first
+static const int DCS_BITS = 23, DCS_MARKER = 0x800, DCS_POLY = 0xae3;
+static constexpr float DCS_RATE = 134.4f;
+// what fits the window, with room for one bit to find where they begin
+static const int DCS_SEEN = 35;
+
+int dcs_word(int code)
+{
+	int data = code | DCS_MARKER, rest = 0;
+	for (int i = 0; i < DCS_BITS; ++i) {
+		rest = rest << 1 | (i < 12 ? data >> i & 1 : 0);
+		if (rest & 0x800)
+			rest ^= DCS_POLY;
+	}
+	int word = data;
+	for (int i = 0; i < 11; ++i)
+		word |= (rest >> (10 - i) & 1) << (12 + i);
+	return word;
+}
+
+void tone_tables()
+{
+	tone_rate = float(cur_srate) / TONE_DECIMATE;
+	DSP::Kaiser<float> kaiser(1.3f);
+	DSP::LowPass2<float> low(TONE_CUTOFF, cur_srate);
+	float sum = 0.f, square = 0.f;
+	for (int i = 0; i < TONE_TAPS; ++i)
+		sum += tone_filter[i] = kaiser(i, TONE_TAPS) * low(i, TONE_TAPS);
+	for (int i = 0; i < TONE_TAPS; ++i)
+		tone_filter[i] /= sum;
+	sum = 0.f;
+	for (int i = 0; i < TONE_SAMPLES; ++i) {
+		float w = 1.f - DSP::UnitCircle<float>::cos(2 * i + 1, 2 * TONE_SAMPLES);
+		tone_window[i] = w;
+		sum += w;
+		square += w * w;
+	}
+	tone_scale = 2.f / sum;
+	tone_shape = TONE_BINS * square / (sum * sum);
+	for (int i = 0; i < CTCSS_TONES; ++i)
+		tone_list[i] = ctcss_tones[i];
+	for (int i = 0; i < DCS_CODES; ++i) {
+		dcs_words[i] = dcs_word(dcs_codes[i]);
+		tone_list[CTCSS_TONES + i] = DCS_BASE + dcs_codes[i];
+	}
+}
+
+// a block of the audio below the voice
+void tone_block(int c)
+{
+	static float audio[3 * CHANNEL];
+	Channel &ch = channels[c];
+	for (int k = 0; k < 3; ++k)
+		for (int i = 0; i < CHANNEL; ++i)
+			audio[k * CHANNEL + i] = ch.audio[(block_pos + BLOCKS - 2 + k) % BLOCKS][i];
+	ch.low_pos = (ch.low_pos + 1) % TONE_WINDOW;
+	for (int i = 0; i < TONE_BLOCK; ++i) {
+		const float *in = audio + 3 * CHANNEL - TONE_TAPS - (TONE_BLOCK - 1 - i) * TONE_DECIMATE;
+		float sum = 0.f;
+		for (int k = 0; k < TONE_TAPS; ++k)
+			sum += tone_filter[k] * in[k];
+		ch.low[ch.low_pos][i] = sum;
+	}
+}
+
+// CTCSS is one steady line, on one of the frequencies, with nearly all of the power
+// there is below the voice
+int find_ctcss(const float *low, float *found)
+{
+	static constexpr float SHARE = 0.6f, DEV_MIN = 80.f, OFF_MAX = 1.2f;
+	float sum = 0.f;
+	for (int i = 0; i < TONE_SAMPLES; ++i)
+		sum += tone_window[i] * low[i];
+	float mean = 0.5f * tone_scale * sum;
+	for (int i = 0; i < TONE_SAMPLES; ++i)
+		tone_time[i] = cmplx(tone_window[i] * (low[i] - mean), 0.f);
+	for (int i = TONE_SAMPLES; i < TONE_BINS; ++i)
+		tone_time[i] = cmplx(0.f, 0.f);
+	tone_fwd(tone_freq, tone_time);
+	const float spacing = tone_rate / TONE_BINS;
+	const int first = 45.f / spacing, last = 265.f / spacing;
+	int peak = first + 1;
+	float all = 0.f;
+	for (int i = first; i <= last; ++i) {
+		float p = norm(tone_freq[i]);
+		all += p;
+		if (i > first && i < last && p > norm(tone_freq[peak]))
+			peak = i;
+	}
+	float top = norm(tone_freq[peak]);
+	if (top * tone_shape < SHARE * all || sqrt(top) * tone_scale * DEVIATION < DEV_MIN)
+		return TONE_NONE;
+	float a = decibel(norm(tone_freq[peak - 1]) + 1e-30f), b = decibel(top), d = decibel(norm(tone_freq[peak + 1]) + 1e-30f);
+	float hz = spacing * (peak + 0.5f * (a - d) / min(a - 2.f * b + d, -1e-6f));
+	*found = hz;
+	for (int i = 0; i < CTCSS_TONES; ++i)
+		if (abs(hz - 0.1f * ctcss_tones[i]) < OFF_MAX && abs(hz - 0.1f * ctcss_tones[i]) <=
+				min(i > 0 ? abs(hz - 0.1f * ctcss_tones[i - 1]) : 1e9f,
+				i < CTCSS_TONES - 1 ? abs(hz - 0.1f * ctcss_tones[i + 1]) : 1e9f))
+			return ctcss_tones[i];
+	return TONE_NONE;
+}
+
+int bits_set(int x)
+{
+	int n = 0;
+	for (; x; x &= x - 1)
+		++n;
+	return n;
+}
+
+// DCS is the same 23 bits over and over, so they can begin anywhere. All shifts of
+// a word are words of the Golay code too, seven bits or more from any other, and
+// so are the inverted ones: each is another of the codes the right way up.
+int find_dcs(const float *low)
+{
+	static constexpr float LIKE = 0.8f, DEV_MIN = 80.f;
+	static float sums[TONE_SAMPLES + 1];
+	for (int i = 0; i < TONE_SAMPLES; ++i)
+		sums[i + 1] = sums[i] + low[i];
+	const float length = tone_rate / DCS_RATE;
+	auto upto = [](float x) {
+		int i = x;
+		return DSP::lerp(sums[i], sums[min(i + 1, TONE_SAMPLES)], x - i);
+	};
+		// the mean of each bit, from where the bits differ the most
+	float bits[DCS_SEEN], best = -1.f, mean = 0.f;
+	for (int begin = 0; begin + DCS_SEEN * length <= TONE_SAMPLES; ++begin) {
+		float now[DCS_SEEN], sum = 0.f, square = 0.f;
+		for (int i = 0; i < DCS_SEEN; ++i) {
+			now[i] = (upto(begin + (i + 1) * length) - upto(begin + i * length)) / length;
+			sum += now[i];
+			square += now[i] * now[i];
+		}
+		float spread = square / DCS_SEEN - (sum / DCS_SEEN) * (sum / DCS_SEEN);
+		if (spread > best) {
+			best = spread;
+			mean = sum / DCS_SEEN;
+			for (int i = 0; i < DCS_SEEN; ++i)
+				bits[i] = now[i];
+		}
+	}
+	if (sqrt(max(best, 0.f)) * DEVIATION < DEV_MIN)
+		return TONE_NONE;
+		// those seen twice count together
+	float folded[DCS_BITS];
+	for (int i = 0; i < DCS_BITS; ++i)
+		folded[i] = i + DCS_BITS < DCS_SEEN ? 0.5f * (bits[i] + bits[i + DCS_BITS]) : bits[i];
+		// the carrier can be off and a word has not as many ones as zeros, so
+		// the threshold is in the middle between the means of both
+	float middle = mean;
+	int word = 0;
+	for (int k = 0; k < 4; ++k) {
+		float one = 0.f, zero = 0.f;
+		word = 0;
+		for (int i = 0; i < DCS_BITS; ++i) {
+			if (folded[i] > middle) {
+				word |= 1 << i;
+				one += folded[i];
+			} else {
+				zero += folded[i];
+			}
+		}
+		int ones = bits_set(word);
+		if (!ones || ones == DCS_BITS)
+			return TONE_NONE;
+		middle = 0.5f * (one / ones + zero / (DCS_BITS - ones));
+	}
+	for (int turn = 0; turn < DCS_BITS; ++turn) {
+		int turned = (word >> turn | word << (DCS_BITS - turn)) & ((1 << DCS_BITS) - 1);
+		for (int c = 0; c < DCS_CODES; ++c) {
+			if (bits_set(turned ^ dcs_words[c]) > 2)
+				continue;
+				// how much all that was seen looks like it
+			float with = 0.f;
+			int ones = 0;
+			for (int i = 0; i < DCS_SEEN; ++i) {
+				if (dcs_words[c] >> ((i + DCS_BITS - turn) % DCS_BITS) & 1) {
+					with += bits[i] - mean;
+					++ones;
+				}
+			}
+			float like = with / sqrt(best * ones * (DCS_SEEN - ones));
+			return like > LIKE ? DCS_BASE + dcs_codes[c] : TONE_NONE;
+		}
+	}
+	return TONE_NONE;
+}
+
+// the answer for the last blocks, too
+void know_tone(Channel &ch, int tone, int blocks)
+{
+	ch.tone_now = tone;
+	ch.tone_lost = 0;
+	ch.tone_old = false;
+	for (int i = 0; i < min(blocks, BLOCKS); ++i)
+		ch.tone[(block_pos + BLOCKS - i) % BLOCKS] = tone;
+}
+
+void channel_tone(int c)
+{
+	Channel &ch = channels[c];
+	tone_block(c);
+	if (!ch.open) {
+		if (ch.since >= LOST_BLOCKS)
+			ch.tone_now = TONE_UNKNOWN;
+		ch.tone[block_pos] = ch.tone_now;
+		ch.tone_sure = ch.tone_lost = 0;
+		ch.tone_old = true;
+		return;
+	}
+	ch.tone[block_pos] = ch.tone_now;
+		// the filter still has some of the noise before
+	if (ch.since <= TONE_WINDOW)
+		return;
+	static float low[TONE_SAMPLES];
+	for (int k = 0; k < TONE_WINDOW; ++k)
+		for (int i = 0; i < TONE_BLOCK; ++i)
+			low[k * TONE_BLOCK + i] = ch.low[(ch.low_pos + 1 + k) % TONE_WINDOW][i];
+	float hz = 0.f;
+	int found = find_ctcss(low, &hz);
+	if (found == TONE_NONE) {
+		hz = 0.f;
+		found = find_dcs(low);
+	}
+	if (found == TONE_NONE) {
+		ch.tone_sure = max(ch.tone_sure - 1, 0);
+			// at the latest now, the first block is about to play
+		if (ch.since >= TONE_DELAY && ch.tone_old)
+			know_tone(ch, TONE_NONE, TONE_DELAY);
+		else if (++ch.tone_lost >= LOST_BLOCKS)
+			know_tone(ch, TONE_NONE, 1);
+		return;
+	}
+	if (!ch.tone_sure || found != ch.tone_next || abs(hz - ch.tone_hz) > STEADY) {
+		ch.tone_sure = 0;
+		ch.tone_next = found;
+		ch.tone_hz = hz;
+	}
+	++ch.tone_sure;
+	if (found == ch.tone_now)
+		ch.tone_lost = 0;
+	if (ch.since <= TONE_DELAY) {
+		if (ch.tone_sure >= SURE_BLOCKS)
+			know_tone(ch, found, ch.since);
+	} else if (found != ch.tone_now && ch.tone_sure >= CHANGE_BLOCKS) {
+			// someone else on top: from about the middle of the window
+		know_tone(ch, found, TONE_WINDOW / 2 + CHANGE_BLOCKS);
+	}
+}
+
+bool tone_passes(const Channel &ch, int tone)
+{
+	return ch.filter == TONE_ANY || (ch.filter == TONE_ONLY) == (tone == ch.wanted);
 }
 
 void mix_channels()
@@ -811,9 +1145,13 @@ void mix_channels()
 	static cmplx mixed[CHANNEL];
 	for (int i = 0; i < CHANNEL; ++i)
 		mixed[i] = cmplx(0.f, 0.f);
-		// the block to play and the one after it
-	int now = (block_pos + 1) % BLOCKS, next = (block_pos + 2) % BLOCKS;
-	auto wanted = [now](int c) { return channels[c].voice[now] && (channels_on >> c & 1); };
+		// a block to play or after it, those with a filter are later
+	auto played = [](const Channel &ch, int after) { return (block_pos + BLOCKS - ch.delay + after) % BLOCKS; };
+	auto passes = [](const Channel &ch, int block) { return ch.voice[block] && tone_passes(ch, ch.tone[block]); };
+	auto wanted = [&](int c) {
+		const Channel &ch = channels[c];
+		return passes(ch, played(ch, 0)) && (channels_on >> c & 1);
+	};
 	if (mix_all) {
 		held = -1;
 	} else if (held < 0 || !wanted(held)) {
@@ -826,15 +1164,22 @@ void mix_channels()
 	}
 	for (int c = 0; c < CHANNELS; ++c) {
 		Channel &ch = channels[c];
+			// another delay only while silent
+		int delay = ch.filter == TONE_ANY ? DELAY : TONE_DELAY;
+		if (!ch.gain)
+			ch.delay = delay;
+		int now = played(ch, 0);
 		bool play = wanted(c) && (mix_all || c == held);
-		bool goes_on = play && ch.voice[next];
+		bool goes_on = play && ch.delay == delay && passes(ch, played(ch, 1));
 		channel_info[c][1] = play;
 		if (!play && !ch.gain)
 			continue;
+			// as it was known DELAY blocks later
+		float offset = ch.offsets[played(ch, DELAY)];
 			// the DC of a carrier that is off would thump when fading
 		if (!ch.gain)
-			ch.bias = ch.offset;
-		float step = (ch.offset - ch.bias) / CHANNEL;
+			ch.bias = offset;
+		float step = (offset - ch.bias) / CHANNEL;
 		cmplx pan = spread ? cmplx(ch.left, ch.right) : cmplx(DSP::Const<float>::InvSqrtTwo(), DSP::Const<float>::InvSqrtTwo());
 		for (int i = 0; i < CHANNEL; ++i) {
 			bool on = i < CHANNEL - FADE ? play : goes_on;
@@ -862,6 +1207,8 @@ void produce_output()
 		channel_block(c);
 	for (int c = 0; c < CHANNELS; ++c)
 		channel_squelch(c);
+	for (int c = 0; c < CHANNELS; ++c)
+		channel_tone(c);
 	mix_channels();
 	for (int c = 0; c < CHANNELS; ++c) {
 		const Channel &ch = channels[c];
@@ -869,6 +1216,7 @@ void produce_output()
 		channel_info[c][2] = decibel(ch.carrier + 1e-20f) - decibel(max(ch.power - ch.carrier, 0.f) + 1e-20f);
 		channel_info[c][3] = decibel(ch.power + 1e-20f);
 		channel_info[c][4] = ch.offset_hz;
+		channel_info[c][5] = ch.tone_now;
 	}
 }
 
@@ -1061,6 +1409,26 @@ void change_spread(int on)
 	spread = on;
 }
 
+// 0: whatever the tone, 1: only with this one, 2: all but this one, which is one
+// of the list or zero for none
+void change_tone(int c, int filter, int tone)
+{
+	if (c < 0 || c >= CHANNELS)
+		return;
+	channels[c].filter = filter;
+	channels[c].wanted = tone;
+}
+
+int tone_count()
+{
+	return CTCSS_TONES + DCS_CODES;
+}
+
+int *tone_pointer()
+{
+	return tone_list;
+}
+
 int channel_count()
 {
 	return CHANNELS;
@@ -1095,7 +1463,10 @@ void change_irate(int rate)
 	cur_srate = rate / DECIMATE;
 	channel_filter();
 	audio_filter();
+	tone_tables();
 	for (int c = 0; c < CHANNELS; ++c) {
+		channels[c].delay = DELAY;
+		channels[c].tone_now = TONE_UNKNOWN;
 		channels[c].demod.bandwidth(2.f * DEVIATION / cur_srate);
 			// not all the way to the side, and as loud everywhere
 		int n = 1 + 2 * c;

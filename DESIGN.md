@@ -11,6 +11,8 @@ FFT of 40960, a hop of 32768
   '-- 16 times, the bins around a channel --> inverse FFT of 640
         |
       37.5 kHz: demodulator, squelch, three blocks of delay
+        |        |
+        |     below 300 Hz, 1172 Hz: CTCSS and DCS
         |
       added up, left and right
         |
@@ -81,6 +83,38 @@ other channels, and what is said makes no difference.
 
 How far a carrier is off is the mean of the demodulator while open. It is taken
 out before the audio fades in and out, as it would thump.
+
+## CTCSS and DCS
+
+Under the voice, a radio can send a steady tone, one of 50 from 67 to 254.1 Hz, or
+a code: 23 bits over and over, at 134.4 bits per second. Every open channel looks
+for both, whether someone filters or not. A lowpass of 1025 taps gives every 32nd
+sample, 1172 Hz, and the last 20 blocks of that, 273 ms, are the window.
+
+- CTCSS: Hann and an FFT of 1024, mostly zeros, so 1.14 Hz per bin, and a parabola
+  through the peak gives the frequency to a fraction of that. The closest tones are
+  2.3 Hz apart. The line must have 60% of all the power from 45 to 265 Hz, at least
+  80 Hz of deviation, and be within 1.2 Hz of a tone.
+- A hummed note can look like that for a moment, but a voice wavers and a crystal
+  does not. So the frequency must stay within 0.2 Hz, five blocks long.
+- DCS: the mean of each of 35 bits, beginning where the bits differ the most. Those
+  seen twice are added, and the threshold is between the mean of the ones and that
+  of the zeros, as the carrier can be off. Nobody says where a word begins, but the
+  words are of a cyclic Golay code: every shift of one is seven bits or more from
+  any other, so of all the shifts and codes, only one can be two bits away or less.
+  Then all of the 35 bits must look like it, with a correlation of 0.8.
+- An inverted word is another code of the list: 023 inverted is 047. So there is no
+  telling them apart, and only the name that is not inverted is shown.
+
+After 32 blocks, 0.44 s, without an answer there is no tone. A channel with a filter
+waits that long with its audio, instead of three blocks, and each block of it has
+the tone as known by the time it plays: nothing of the beginning is lost and nothing
+of the wrong ones is heard. Once there is an answer, another one must come 20 times
+in a row, as when a stronger radio talks over the first, and goes back to where that
+began. The answer stays for 0.5 s without a tone or a carrier, for short fades.
+
+Made up signals at 5 dB of carrier over the noise and 300 Hz of deviation: CTCSS
+known 98% of the time and DCS 100%, and never a wrong one.
 
 ## Audio
 
