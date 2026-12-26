@@ -192,8 +192,8 @@ if (navigator.usb) {
 
 // The band stays, PMR446 around its middle, and only the dongle moves: the module
 // takes the channels from where they are in the dongle's 2.4 MHz. So the dongle can
-// be anywhere near, as long as all of the band is in there, best with the band
-// neither in its middle, where there is a spike of DC, nor at the edges.
+// be anywhere near, as long as all of the band is in there. It starts in the
+// middle of the band, on the border of channels 8 and 9.
 const BAND = 446100000;
 
 // The crystal of the dongle is off by some parts per million, and at 446 MHz
@@ -218,7 +218,7 @@ var freq_busy = false;
 var dongle_next;
 var dongle_freq = null;
 	// where to go when connecting, the true frequency
-var dongle_start = 445600000;
+var dongle_start = BAND;
 
 // typed: there at once, however small the move
 function tune_dongle(freq) {

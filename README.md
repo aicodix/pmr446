@@ -40,8 +40,8 @@ Radios are off by up to 1 kHz themselves, about 2 ppm.
 
 ## Where the dongle is
 
-The dongle need not be in the middle of the band, and better is not: there is a
-spike of DC there, which looks like a carrier. It starts 500 kHz below. Drag the
+The dongle starts in the middle of the band, at 446.1 MHz, on the border of
+channels 8 and 9. Its DC would look like a carrier there and is taken out. Drag the
 RF spectrum or type a frequency to move it, as far as the band is still in there,
 up to 1.08 MHz to either side. A strong station can make products in the tuner
 that land in a channel, and somewhere else they fall elsewhere. Less gain helps
