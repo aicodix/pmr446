@@ -3,34 +3,32 @@
 <head>
 <meta charset="utf-8">
 <meta name="color-scheme" content="light dark">
-<title>WebUSB and WebAssembly RTL-SDR Example</title>
+<title>PMR446 Scanner</title>
 <style>
 #controls { display: flex; flex-wrap: wrap; gap: 8px; }
 #controls fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; }
 #gain-slider { width: 200px; }
 #gain-value { min-width: 4em; }
-#width { min-width: 6.5em; }
-#controls #rds { display: block; flex: 1 1 100%; min-width: 0; min-inline-size: 0; }
-/* fixed lines, cut with an ellipsis, so new RDS does not move the page; the whole text is in the tooltip */
-.rds-line { height: 1.5em; line-height: 1.5em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: smaller; }
-.rds-line:first-of-type { height: 2em; line-height: 2em; font-size: inherit; }
-#rds-ps { display: inline-block; width: 8ch; font-family: monospace; font-size: 1.4em; font-weight: bold; white-space: pre; vertical-align: bottom; }
-#rds-rt { margin-left: 1em; font-family: monospace; white-space: pre; }
-#rds .gap { opacity: 0.35; }
-#rds-texts { height: 6em; font-size: smaller; }
-#rds-texts div { height: 1.5em; line-height: 1.5em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#rds-texts div.now { font-weight: bold; }
-#rds .cached { opacity: 0.55; font-style: italic; }
-#rds-af { display: flex; flex-wrap: nowrap; gap: 0.3em; align-items: center; height: 2.2em; overflow-x: auto; overflow-y: hidden;
-	scrollbar-width: thin; white-space: nowrap; font-size: smaller; }
-#freq-input { width: 5em; }
 #dongle-input { width: 6em; }
+#ppm-input { width: 5em; }
 #dongle-offset { min-width: 10em; }
-#rds-af button { font-size: inherit; padding: 0.1em 0.4em; flex: none; }
-#rds-af button:disabled { font-weight: bold; }
-#rds-log { max-height: 30em; overflow: auto; margin: 0.5em 0 0; font-size: smaller; }
-#rds-counts { font-size: smaller; }
 .level { min-width: 3.5em; }
+#channels { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 6px; max-width: 1056px; margin: 1em 0; }
+.channel { border: 1px solid #7f7f7f; border-radius: 4px; padding: 4px 8px; }
+.channel.open { outline: 1px solid #2e9e4f; border-color: #2e9e4f; }
+.channel.heard { outline-width: 3px; }
+.channel.off { opacity: 0.5; }
+.channel > div { display: flex; align-items: center; gap: 6px; height: 1.7em; white-space: nowrap; }
+.channel b { min-width: 1.4em; text-align: right; font-size: 1.2em; }
+.channel .freq, .channel .last { flex: 1; }
+.channel .last, .channel .num { font-size: smaller; font-variant-numeric: tabular-nums; }
+.channel .bar { position: relative; flex: 1; height: 8px; background: rgba(127, 127, 127, 0.3); }
+.channel .bar i { position: absolute; left: 0; top: 0; bottom: 0; background: #7f7f7f; }
+.channel.open .bar i { background: #2e9e4f; }
+.channel .bar u { position: absolute; top: -3px; bottom: -3px; width: 2px; background: currentColor; }
+.channel .num { min-width: 3.6em; text-align: right; }
+.channel button { font-size: smaller; }
+.channel button.align { min-width: 6em; }
 #no-webusb { color: #c00000; }
 footer { margin-top: 2em; font-size: smaller; }
 #output figure { display: inline-block; margin: 0 8px 8px 0; vertical-align: top; }
@@ -39,24 +37,14 @@ footer { margin-top: 2em; font-size: smaller; }
 #output .row figcaption { max-width: 256px; }
 .axis { position: relative; width: 1056px; height: 1.3em; margin-top: -12px; font-size: smaller; }
 .axis span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
-.names { position: relative; display: inline-block; }
-.names canvas { display: block; }
-.names span { position: absolute; top: 4px; transform: translateX(-50%); white-space: nowrap; font-size: smaller;
-	padding: 0 0.3em; border-radius: 3px; cursor: pointer; user-select: none;
-	background: light-dark(rgba(255, 255, 255, 0.75), rgba(0, 0, 0, 0.6)); color: light-dark(black, white); }
-.names span:hover { outline: 1px solid currentColor; }
-.names span.claimed { font-style: italic; opacity: 0.6; }
-.favorite { display: inline-flex; }
-.favorite button + button { padding: 0 0.3em; }
-.favorite button:disabled { font-weight: bold; }
-.names span::after { content: "\25BE"; position: absolute; left: 50%; top: 1.1em; transform: translateX(-50%); }
+#spectrum, #spectrogram { cursor: ew-resize; }
 </style>
 </head>
 <body>
-<h1>WebUSB and WebAssembly RTL-SDR Example</h1>
+<h1>PMR446 Scanner</h1>
 <p>
-FM radio for RTL-SDR dongles with an E4000 or R820T tuner.<br />
-Click "Connect" and drag the spectrum to tune.
+Hears all 16 channels of PMR446 at once, with an RTL-SDR dongle with an E4000 or R820T tuner.<br />
+Click "Connect", and the first time, correct the crystal of the dongle: at 446 MHz it can be off by more than a channel.
 Don't forget to disconnect when leaving this page.
 </p>
 <p id="no-webusb" hidden>
@@ -72,32 +60,29 @@ on a computer or an Android device.
 <button id="record" onclick="record_iq()" disabled title="save 5 seconds of the raw samples, 8-bit I and Q at 2.4 MHz, as rtl_sdr writes them; the name of the file has the frequency and the gain, and &quot;changed&quot; if the automatic gain stepped meanwhile">record IQ</button>
 </fieldset>
 <fieldset>
-<legend>Tune</legend>
-<label for="freq-input">station</label>
-<button onclick="step_freq(-1)" title="0.1 MHz down, or the left arrow key, with shift 1 MHz, or the mouse wheel over the spectrum">&minus;</button>
-<input type="text" inputmode="decimal" id="freq-input" autocomplete="off" size="6" title="type the frequency of the station in MHz and press enter: the dongle stays while the station is within its band, and otherwise goes there too, with the station in the middle"
-	onkeydown="if (event.key == 'Enter') this.blur()" onchange="tune_to(this.value)">
-<span>MHz</span>
-<button onclick="step_freq(1)" title="0.1 MHz up, or the right arrow key, with shift 1 MHz, or the mouse wheel over the spectrum">+</button>
-<label for="dongle-input">dongle</label>
-<input type="text" inputmode="decimal" id="dongle-input" autocomplete="off" size="8" disabled title="where the dongle is, the middle of the RF spectrum: type a frequency in MHz and press enter to move it: the station stays if it fits in the band there, and otherwise comes along to the middle"
-	onkeydown="if (event.key == 'Enter') this.blur()" onchange="tune_dongle(this.value)">
-<span>MHz</span>
-<span id="dongle-offset" title="how far the dongle is from the station"></span>
+<legend>Listen</legend>
+<select id="mix" autocomplete="off" onchange="change_mix()" title="when more than one channel is open">
+<option value="1" selected title="everything at once">all open channels, mixed</option>
+<option value="0" title="stays on a channel until it closes, then takes the next open one">one channel at a time</option>
+</select>
+<label title="channel 1 to the left and 16 to the right, so voices at once are easier to tell apart"><input type="checkbox" id="spread" autocomplete="off" onchange="change_spread()" checked>spread left to right</label>
+<button onclick="listen_to(ALL)">hear all</button>
 </fieldset>
 <fieldset>
-<legend>Favorites</legend>
-<span id="favorites"></span>
-<button id="favorite-add" onclick="add_favorite()" title="add the tuned frequency to the favorites">+ add</button>
-<button onclick="forget_stations()" title="forget all stations heard, the frequencies they named and the gains found for each, but keep the favorites">forget stations</button>
+<legend>Squelch</legend>
+<input type="range" id="squelch" autocomplete="off" min="0" max="30" step="1" value="10" oninput="change_squelch()" title="how many dB the carrier must be above the noise in its channel to open it, and 3 dB less to close it, or always open">
+<span id="squelch-value" class="level"></span>
 </fieldset>
-<fieldset id="rds">
-<legend>RDS</legend>
-<div class="rds-line"><span id="rds-ps" title="the name of the station"></span><span id="rds-rt" title="RadioText"></span></div>
-<div id="rds-texts" title="the texts the station sent lately, in the order they first came, the one it is sending now in bold: many send a piece of music as several, title, composer and performers"></div>
-<div class="rds-line" id="rds-info"></div>
-<div class="rds-line" id="rds-more"></div>
-<div id="rds-af" title="the frequencies of this programme the station names, kept while hopping between them"></div>
+<fieldset>
+<legend>Dongle</legend>
+<label for="ppm-input">crystal</label>
+<input type="number" id="ppm-input" autocomplete="off" min="-200" max="200" step="0.5" value="0" title="how far the crystal of the dongle is off, in parts per million: at 446 MHz 28 ppm are a whole channel. Send on a known channel with a radio of your own, change this until the signal is in that channel, and then click how far off it is" onchange="change_ppm(this.value)">
+<span>ppm</span>
+<label for="dongle-input">at</label>
+<input type="text" inputmode="decimal" id="dongle-input" autocomplete="off" size="8" disabled title="where the dongle is, the middle of the RF spectrum: type a frequency in MHz and press enter to move it, as far as the band is still in there"
+	onkeydown="if (event.key == 'Enter') this.blur()" onchange="tune_dongle(this.value)">
+<span>MHz</span>
+<span id="dongle-offset" title="how far the dongle is from the middle of the band"></span>
 </fieldset>
 <fieldset>
 <legend>Gain</legend>
@@ -106,28 +91,13 @@ on a computer or an Android device.
 <span id="gain-value"></span>
 </fieldset>
 <fieldset>
-<legend>Audio</legend>
-<select id="type" autocomplete="off" onchange="change_type(this.value)">
-<option value="0" selected title="blends towards mono as the noise rises">Stereo WFM, auto blend</option>
-<option value="3">Stereo WFM, always stereo</option>
-<option value="1">Mono WFM</option>
-<option value="2">Mono NFM</option>
-</select>
-<span id="width" title="how wide the stereo is now: the auto blend narrows it towards mono when the noise in L&minus;R gets too loud"></span>
-<select id="region" autocomplete="off" onchange="change_region(this.value)">
-<option value="1" selected>Europe and Asia</option>
-<option value="2">The Americas</option>
-<option value="0">No de-emphasis</option>
-</select>
-</fieldset>
-<fieldset>
 <legend>Spectrums</legend>
 <label title="the top of the RF spectrum and waterfall, in dB of a full scale tone at the ADC, 80 dB shown below it">RF top
 <input type="range" id="rf-top" autocomplete="off" min="-60" max="0" step="1" value="0" oninput="change_rf_top(this.value)"></label>
 <span id="rf-top-value" class="level"></span>
-<label title="the top of the multiplex spectrum, in dB of a tone at full deviation, 75 kHz, 100 dB shown below it">multiplex top
-<input type="range" id="mpx-top" autocomplete="off" min="-60" max="0" step="1" value="0" oninput="change_mpx_top(this.value)"></label>
-<span id="mpx-top-value" class="level"></span>
+<label title="the top of the spectrum and waterfall of the band, in dB of a full scale tone at the ADC, 80 dB shown below it">band top
+<input type="range" id="band-top" autocomplete="off" min="-60" max="0" step="1" value="-30" oninput="change_band_top(this.value)"></label>
+<span id="band-top-value" class="level"></span>
 </fieldset>
 <fieldset>
 <legend>Display</legend>
@@ -135,56 +105,34 @@ on a computer or an Android device.
 <button id="background-toggle" onclick="toggle_background();">toggle background</button>
 </fieldset>
 </div>
-<div id="output" onmousemove="mouseMove(event);" onmousedown="mouseDown(event);" onmouseup="mouseUp(event);">
-<div class="row">
+<div id="channels"></div>
+<div id="output">
 <figure>
-<canvas id="scope"></canvas>
-<figcaption><b>I/Q</b> from the dongle: a round circle is good, flat sides mean it clips</figcaption>
+<canvas id="band"></canvas>
+<div class="axis" id="band-axis"></div>
+<figcaption><b>Band</b>: the 16 channels between their borders, 234 Hz per pixel. The open ones are shaded, and those you hear darker. 80 dB below the band top, 0 dB is a full scale tone</figcaption>
 </figure>
 <figure>
-<canvas id="stereo" title="Like a classic X-Y scope of left against right, turned by 45 degrees, as on studio meters, so it reads like a stage in front of you"></canvas>
-<figcaption><b>Goniometer</b>: left and right, with L+R upwards and R&minus;L sideways.
-Mono is a vertical line, left or right alone lean that way, wide stereo is a ball,
-and a horizontal line means out of phase, which cancels in mono.
-The bar is their correlation, from &minus;1 to +1</figcaption>
+<canvas id="bandgram"></canvas>
+<figcaption><b>Waterfall of the band</b> over the last 14 seconds, newest at the top</figcaption>
 </figure>
 <figure>
-<canvas id="constellation" title="the 57 kHz subcarrier of RDS after the Costas loop, at the moment of each bit"></canvas>
-<figcaption><b>RDS</b>: the BPSK of the last 4096 bits, the older the fainter.
-Two tight dots left and right are clean bits, the wider they spread the
-more noise, a ring means the carrier is not locked, and a shapeless cloud means no RDS</figcaption>
-</figure>
-</div>
-<figure>
-<div class="names" id="rf-names"><canvas id="spectrum"></canvas></div>
+<canvas id="spectrum" class="wide"></canvas>
 <div class="axis" id="rf-axis"></div>
-<figcaption><b>RF spectrum</b>: the 2.4 MHz of the dongle, the station as a rectangle. Drag the rectangle to tune, or anything else to move the dongle beside the station, as far as the station stays in its band. Above a station, its name once heard. 80 dB below the RF top, 0 dB is a full scale tone</figcaption>
+<figcaption><b>RF spectrum</b>: the 2.4 MHz of the dongle, the band as a rectangle. Drag it to move the dongle, as far as the band stays in there: away from strong stations, and from the spike in the middle. 80 dB below the RF top, 0 dB is a full scale tone</figcaption>
 </figure>
 <figure>
-<canvas id="spectrogram"></canvas>
+<canvas id="spectrogram" class="wide"></canvas>
 <figcaption><b>Waterfall</b>: the RF spectrum over the last 3.5 seconds, newest at the top</figcaption>
 </figure>
 <figure>
-<canvas id="multiplex"></canvas>
-<div class="axis" id="mpx-axis"></div>
-<figcaption><b>Multiplex</b>: the demodulated signal from 0 to 102.4 kHz, 100 Hz per pixel, behind its own wide filter whatever the audio uses, with the audio (L+R) up to 15 kHz,
-the pilot at 19 kHz, L&minus;R around 38 kHz and RDS at 57 kHz. 100 dB below the multiplex top, 0 dB is a tone at full deviation</figcaption>
+<canvas id="scope"></canvas>
+<figcaption><b>I/Q</b> from the dongle: a round cloud is good, flat sides mean it clips</figcaption>
 </figure>
 </div>
-<fieldset id="rds-groups">
-<legend><label title="every group the station sends, for those who want to see what RDS says in detail"><input type="checkbox" id="rds-log-on" autocomplete="off" onchange="toggle_log()">RDS log</label></legend>
-<div id="rds-log-box" hidden>
-<label title="show each group only the first time it arrives"><input type="checkbox" id="rds-new" autocomplete="off" onchange="show_log()" checked>new only</label>
-<label title="stop scrolling, but keep recording"><input type="checkbox" id="rds-pause" autocomplete="off" onchange="show_log()">pause</label>
-<button onclick="clear_log()">clear</button>
-<button onclick="save_log()" title="everything recorded, as text">save</button>
-<span id="rds-counts"></span>
-<pre id="rds-log" title="every group the station sends: time, group type, the blocks A to D in hex, with * for a block fit to read but not sure, and ---- for a missing one, and what they say"></pre>
-</div>
-</fieldset>
 <footer>
 <p>
-Source code: <a href="https://github.com/aicodix/webfm">https://github.com/aicodix/webfm</a><br />
+Based on <a href="https://github.com/aicodix/webfm">https://github.com/aicodix/webfm</a><br />
 This code is released under the <a href="https://landley.net/toybox/license.html">"zero clause" BSD license</a>.<br />
 DISCLAIMER: This software is provided "as is", without warranty of any kind.
 Use it at your own risk.<br />
@@ -196,9 +144,11 @@ Version: <span id="version" title="a fingerprint of the files the page runs from
 const sample_rate = 2400000;
 const freq_bins = 1024;
 const freq_spacing = sample_rate / freq_bins;
-var current_freq = 106400000;
+	// the middle of PMR446, and its channels
+const BAND = 446100000, CHANNELS = 16, SPACING = 12500, ALL = 0xffff;
+const channel_freq = i => BAND + (i - (CHANNELS - 1) / 2) * SPACING;
 	// where the dongle is, the middle of the RF spectrum
-var dongle_freq = current_freq;
+var dongle_freq = 445600000;
 	// and where the tuner really is, which can be a little beside that
 var tuner_freq = null;
 var connected = false;
@@ -234,51 +184,23 @@ function on_message(e) {
 	case "status":
 		update_status(msg.value);
 		break;
-	case "freq": {
-		const moved = Math.abs(msg.value - current_freq) >= 50000;
-		if (moved)
-			tuned_since = performance.now();
-		current_freq = msg.value;
-		show_freq();
-		save_settings({ freq: Math.round(msg.value / 100000) * 100000 });
-		jump_agc();
-			// what was heard here last time, until RDS arrives
-		if (moved)
-			show_rds(null);
-		else
-			show_af({ pi: null, af: [] });
-		show_names();
-		show_favorites();
-		break;
-	}
 	case "dongle": {
-		if (drag)
-			drag_moved(msg.value.freq);
 		dongle_freq = msg.value.freq;
-		if (msg.value.fit)
-			station_fit = msg.value.fit;
+		dongle_fit = msg.value.fit;
 			// where the dongle really is, which can be a little from where the picture is
-		const tuner = msg.value.tuner != null ? msg.value.tuner : dongle_freq;
-		tuner_freq = tuner;
+		tuner_freq = msg.value.tuner != null ? msg.value.tuner : dongle_freq;
 		show_dongle();
-		const khz = Math.round((tuner - current_freq) / 1000);
+		const khz = Math.round((tuner_freq - BAND) / 1000);
 		document.getElementById("dongle-offset").textContent = khz ? Math.abs(khz) + " kHz " +
-			(khz < 0 ? "below" : "above") : "on the station";
+			(khz < 0 ? "below" : "above") : "on the band";
 		rf_centre.textContent = (dongle_freq / 1e6).toFixed(3) + " MHz";
-		show_names();
 		break;
 	}
+	case "channels":
+		show_channels(msg.value);
+		break;
 	case "gains":
 		init_gain(msg.value);
-		break;
-	case "rds":
-		show_rds(msg.value);
-		break;
-	case "rds_log":
-		msg.value.forEach(add_log);
-		break;
-	case "width":
-		document.getElementById("width").textContent = msg.value < 0 ? "mono" : msg.value + "% stereo";
 		break;
 	case "agc":
 		show_agc(msg.value);
@@ -295,7 +217,7 @@ function on_message(e) {
 		document.getElementById("dongle-input").disabled = !connected;
 		document.getElementById("record").textContent = "record IQ";
 		if (!connected) {
-			document.getElementById("width").textContent = "";
+			show_channels(null);
 			document.getElementById("dongle-input").value = "";
 			document.getElementById("dongle-offset").textContent = "";
 		}
@@ -303,9 +225,9 @@ function on_message(e) {
 	}
 }
 
-	// the module makes these rates, for any other the browser converts from 48 kHz
+	// the module makes 44.1 and 48 kHz, for any other the browser converts from 48 kHz
 let context = new AudioContext();
-if (![44100, 48000, 88200, 96000, 176400, 192000].includes(context.sampleRate)) {
+if (![44100, 48000].includes(context.sampleRate)) {
 	context.close();
 	context = new AudioContext({ sampleRate: 48000 });
 }
@@ -320,21 +242,17 @@ document.addEventListener("click", start_audio);
 const scope = document.getElementById("scope").transferControlToOffscreen();
 const spectrum = document.getElementById("spectrum").transferControlToOffscreen();
 const spectrogram = document.getElementById("spectrogram").transferControlToOffscreen();
-const stereo = document.getElementById("stereo").transferControlToOffscreen();
-const constellation = document.getElementById("constellation").transferControlToOffscreen();
-const multiplex = document.getElementById("multiplex").transferControlToOffscreen();
+const band = document.getElementById("band").transferControlToOffscreen();
+const bandgram = document.getElementById("bandgram").transferControlToOffscreen();
 send("init", {
 	scope: scope,
 	spectrum: spectrum,
 	spectrogram: spectrogram,
-	stereo: stereo,
-	constellation: constellation,
-	multiplex: multiplex,
+	band: band,
+	bandgram: bandgram,
 	port: channel.port1,
 	rate: context.sampleRate
-}, [scope, spectrum, spectrogram, stereo, constellation, multiplex, channel.port1]);
-send("type", Number(document.getElementById("type").value));
-send("region", Number(document.getElementById("region").value));
+}, [scope, spectrum, spectrogram, band, bandgram, channel.port1]);
 
 	// start with the fingerprint in the URLs, so the files match what it names
 function start(version) {
@@ -366,539 +284,134 @@ context.audioWorklet.addModule("audio.js" + suffix)
 	.catch(handle_error);
 }
 
-// the programme types of RDS, and of RBDS in the Americas
-const pty_rds = ["", "News", "Current affairs", "Information", "Sport", "Education", "Drama", "Culture",
-	"Science", "Varied", "Pop music", "Rock music", "Easy listening", "Light classical", "Serious classical",
-	"Other music", "Weather", "Finance", "Children's programmes", "Social affairs", "Religion", "Phone-in",
-	"Travel", "Leisure", "Jazz music", "Country music", "National music", "Oldies music", "Folk music",
-	"Documentary", "Alarm test", "Alarm"];
-const pty_rbds = ["", "News", "Information", "Sports", "Talk", "Rock", "Classic rock", "Adult hits",
-	"Soft rock", "Top 40", "Country", "Oldies", "Soft", "Nostalgia", "Jazz", "Classical", "Rhythm and blues",
-	"Soft rhythm and blues", "Language", "Religious music", "Religious talk", "Personality", "Public",
-	"College", "", "", "", "", "", "Weather", "Emergency test", "Emergency"];
+// the channels: a card for each, with how far its carrier is above the noise
+// against the squelch, when it was last open, and what to listen to
+const METER = 40;
+var listening = ALL;
+const cards = [];
 
-var rds_state;
+function element(tag, name, parent) {
+	const e = document.createElement(tag);
+	if (name)
+		e.className = name;
+	parent.append(e);
+	return e;
+}
 
-// The last texts of a station together, as many send a piece of music as
-// several in a row, title, composer and performers, each of which alone
-// reads like a fragment. Only texts that arrived complete and sure, the
-// four heard most lately, in the order they first came, so the lines stay
-// put while the station goes round them.
-const RDS_TEXTS = 4;
-var rds_texts = [], rds_texts_pi = null, rds_texts_count = 0;
+for (let i = 0; i < CHANNELS; ++i) {
+	const box = element("div", "channel", document.getElementById("channels"));
+	const top = element("div", "", box), middle = element("div", "", box), bottom = element("div", "", box);
+	element("b", "", top).textContent = i + 1;
+	element("span", "freq", top).textContent = (channel_freq(i) / 1e6).toFixed(5) + " MHz";
+	const label = element("label", "", top);
+	const hear = element("input", "", label);
+	hear.type = "checkbox";
+	hear.autocomplete = "off";
+	hear.onchange = () => listen_to(listening ^ 1 << i);
+	label.append("hear");
+	label.title = "listen to channel " + (i + 1);
+	const only = element("button", "", top);
+	only.textContent = "only";
+	only.title = "listen to channel " + (i + 1) + " alone, and again for all of them";
+	only.onclick = () => listen_to(listening == 1 << i ? ALL : 1 << i);
+	const bar = element("span", "bar", middle);
+	bar.title = "the carrier above the noise in the channel, and the squelch as a line";
+	const card = { box: box, hear: hear, fill: element("i", "", bar), mark: element("u", "", bar),
+		snr: element("span", "num", middle), last: element("span", "last", bottom),
+		align: element("button", "align", bottom), since: null, until: null, off: null };
+	card.align.title = "how far the carrier is off: click to correct the crystal of the dongle so that this one is right. Radios are off themselves, by up to 1 kHz";
+	card.align.style.visibility = "hidden";
+	card.align.onclick = () => align(i);
+	cards.push(card);
+}
 
-function show_texts(state, pi, cache) {
-	if (pi != rds_texts_pi) {
-			// another programme: what it sent last time, until it sends again
-		rds_texts = cache && cache.texts ? cache.texts.map((text, i) => ({ text: text, first: i - 100, last: i - 100, cached: true })) : [];
-		rds_texts_pi = pi;
-	}
-	if (state && state.rt_done && state.rt) {
-		const known = rds_texts.find(t => t.text == state.rt);
-		if (known) {
-			known.last = ++rds_texts_count;
-			known.cached = false;
-		} else {
-			rds_texts.push({ text: state.rt, first: rds_texts_count, last: ++rds_texts_count, cached: false });
-			if (rds_texts.length > RDS_TEXTS)
-				rds_texts.splice(rds_texts.indexOf(rds_texts.reduce((a, b) => a.last < b.last ? a : b)), 1);
+function set_text(e, text) {
+	if (e.textContent != text)
+		e.textContent = text;
+}
+
+function duration(ms) {
+	const s = Math.round(ms / 1000);
+	return s < 60 ? s + " s" : s < 3600 ? Math.floor(s / 60) + " min" : Math.floor(s / 3600) + " h";
+}
+
+function show_channels(list) {
+	const now = performance.now();
+	cards.forEach((card, i) => {
+		const c = list ? list[i] : { open: false, heard: false, snr: 0, level: -200, off: 0 };
+		card.box.classList.toggle("open", c.open);
+		card.box.classList.toggle("heard", c.heard);
+		if (c.open && card.since == null)
+			card.since = now;
+		if (!c.open && card.since != null) {
+			card.lasted = now - card.since;
+			card.since = null;
+			card.until = now;
 		}
-	}
-	const box = document.getElementById("rds-texts");
-	const lines = [...rds_texts].sort((a, b) => a.first - b.first);
-	while (box.children.length < RDS_TEXTS)
-		box.append(document.createElement("div"));
-	[...box.children].forEach((line, i) => {
-		const text = lines[i] ? lines[i].text : "";
-		if (line.textContent != text)
-			line.textContent = text;
-		line.title = text;
-		line.classList.toggle("now", !!lines[i] && !!state && text == state.rt);
-		line.classList.toggle("cached", !!lines[i] && lines[i].cached);
+		if (c.open) {
+			card.off = c.off;
+			const khz = (c.off / 1000).toFixed(1).replace("-", "\u2212");
+			set_text(card.align, (c.off >= 0 ? "+" : "") + khz + " kHz");
+			card.align.style.visibility = "";
+		}
+		const snr = Math.min(Math.max(c.snr, 0), METER);
+		card.fill.style.width = 100 * snr / METER + "%";
+		set_text(card.snr, list ? Math.round(snr) + " dB" : "");
+		set_text(card.last, card.since != null ? "open for " + duration(now - card.since) :
+			card.until != null ? duration(now - card.until) + " ago, for " + duration(card.lasted) : "");
 	});
 }
 
-// What each programme sent, by PI, kept with the stations across reloads,
-// so tuning to one shows at once what it sent last time, faint, with when,
-// and each part replaced as it arrives again. A few hundred bytes each, as
-// RDS has little room: 8 characters of name, 64 of text, and so on.
-const RDS_CACHED = ["ps", "rt", "pty", "tp", "lps", "ptyn", "ms", "stereo", "ecc", "tags", "others", "apps"];
-var cache_save_timer;
-
-function has_value(v) {
-	return v != null && v !== "" && v !== false && !(Array.isArray(v) && !v.length);
-}
-
-function update_cache(state) {
-	const prog = state.synced && state.pi != null && programmes.get(pi_hex(state.pi));
-	if (!prog)
-		return;
-	const rds = prog.rds || {};
-	for (const key of RDS_CACHED)
-		if (has_value(state[key]) && (key != "rt" || state.rt_done))
-			rds[key] = state[key];
-	rds.texts = [...rds_texts].sort((a, b) => a.first - b.first).map(t => t.text);
-	rds.time = Date.now();
-	prog.rds = rds;
-		// not on every group, at most every few seconds
-	if (!cache_save_timer)
-		cache_save_timer = setTimeout(() => { cache_save_timer = undefined; save_stations(); }, 5000);
-}
-
-	// the programme last heard at the tuned frequency, until RDS tells its PI
-function tuned_pi() {
-	const h = heard.get((current_freq / 1e6).toFixed(1));
-	return h ? parseInt(h.pi, 16) : null;
-}
-
-function when(time) {
-	const d = new Date(time), now = new Date();
-	const hm = two(d.getHours()) + ":" + two(d.getMinutes());
-	return d.toDateString() == now.toDateString() ? hm : d.getDate() + "." + (d.getMonth() + 1) + ". " + hm;
-}
-
-	// in a fixed width, every character where it will be, and the ones not
-	// arrived yet as faint underscores, as each piece of RDS says where it goes
-function show_chars(element, text) {
-	if (element.dataset.view === text)
-		return;
-	element.dataset.view = text;
-	element.replaceChildren();
-	for (const run of text.match(/\0+|[^\0]+/g) || []) {
-		if (run[0] == "\0") {
-			const gap = document.createElement("span");
-			gap.className = "gap";
-			gap.textContent = "_".repeat(run.length);
-			element.append(gap);
-		} else {
-			element.append(run);
-		}
-	}
-}
-
-function show_rds(state) {
-	rds_state = state;
-	const live = state && (state.synced || state.ps) ? state : null;
-	const pi = live && live.pi != null ? live.pi : connected ? tuned_pi() : null;
-	const prog = pi != null && programmes.get(pi_hex(pi));
-	const cache = prog && prog.rds;
-	show_texts(live, pi, cache);
-	if (live)
-		update_cache(live);
-	const ps = document.getElementById("rds-ps");
-	const rt = document.getElementById("rds-rt");
-	const info = document.getElementById("rds-info");
-	const extra = document.getElementById("rds-more");
-	if (!live && !cache) {
-		show_chars(ps, connected ? "no RDS" : "");
-		show_chars(rt, "");
-		info.textContent = extra.textContent = "";
-		ps.classList.remove("cached");
-		rt.classList.remove("cached");
-		extra.classList.remove("cached");
-		return;
-	}
-		// what arrived now, and the rest from last time
-	const stale = new Set();
-	state = Object.assign({ synced: false, ok: 0, pi: pi, ps: "", rt: "", tags: [], others: [], apps: [], af: [] }, live);
-	if (cache)
-		for (const key of RDS_CACHED)
-			if (!has_value(state[key]) && has_value(cache[key])) {
-				state[key] = cache[key];
-				stale.add(key);
-			}
-		// a text still arriving that begins as the one of last time, where its
-		// characters are known yet: that one, until it is done
-	if (live && live.rt && !live.rt_done && cache && cache.rt && [...live.rt].every((c, i) => c == cache.rt[i] || c == " ")) {
-		state.rt = cache.rt;
-		stale.add("rt");
-	}
-	state.pi = pi;
-	show_chars(ps, stale.has("ps") || !live ? state.ps : live.ps_view || "\0".repeat(8));
-	ps.classList.toggle("cached", stale.has("ps"));
-	show_chars(rt, stale.has("rt") || !live ? state.rt : live.rt_view || "");
-	rt.title = state.rt || "RadioText";
-	rt.classList.toggle("cached", stale.has("rt"));
-	const parts = [];
-	if (state.pty) {
-		const names = document.getElementById("region").value == "2" ? pty_rbds : pty_rds;
-		parts.push(names[state.pty] || "PTY " + state.pty);
-	}
-	if (state.pi != null)
-		parts.push("PI " + state.pi.toString(16).toUpperCase().padStart(4, "0"));
-	if (state.tp)
-		parts.push(state.ta ? "traffic now" : "traffic");
-	if (state.time) {
-		const local = new Date(state.time.utc + state.time.offset * 60000);
-		const hours = state.time.offset / 60;
-		parts.push(two(local.getUTCHours()) + ":" + two(local.getUTCMinutes()) +
-			" UTC" + (hours < 0 ? "\u2212" : "+") + Math.abs(hours));
-	}
-	parts.push(live ? state.synced ? state.ok + "% blocks" : "lost" : "no RDS yet");
-	if (stale.size)
-		parts.push("partly from " + when(cache.time) + (live ? ", updating" : ""));
-	info.textContent = parts.join(" \u00b7 ");
-	const more = [];
-	if (state.running) {
-		const artist = state.tags.find(t => t.name == "artist"), title = state.tags.find(t => t.name == "title");
-		if (artist || title)
-			more.push("now: " + [artist, title].filter(t => t).map(t => t.text).join(" \u2013 "));
-	}
-	for (const tag of state.tags)
-		if (tag.name != "artist" && tag.name != "title" || !state.running)
-			more.push(tag.name + ": " + tag.text);
-	if (state.lps)
-		more.push("long name: " + state.lps);
-	if (state.ptyn)
-		more.push("programme type name: " + state.ptyn);
-	if (state.ms)
-		more.push(state.ms);
-	if (state.stereo != null)
-		more.push(state.stereo ? "sent as stereo" : "sent as mono");
-	if (state.ecc != null)
-		more.push("country code " + state.ecc.toString(16).toUpperCase().padStart(2, "0"));
-	for (const other of state.others)
-		more.push("other network " + other.pi.toString(16).toUpperCase().padStart(4, "0") + (other.ps ? " " + other.ps.trim() : ""));
-	if (state.apps.length)
-		more.push("applications: " + state.apps.join(", "));
-	extra.textContent = extra.title = more.join(" \u00b7 ");
-	extra.classList.toggle("cached", ["tags", "lps", "ptyn", "ms", "stereo", "ecc", "others", "apps"].some(k => stale.has(k)));
-		// the frequencies it named last time too, until it names them again
-	show_af({ pi: pi, af: live ? live.af : [] });
-	if (live)
-		remember_name(live);
-}
-
-// What RDS told us, kept in the browser across reloads. heard: by frequency
-// in steps of 0.1 MHz, the programme received there, with its PI and name.
-// programmes: by PI, the name and the other frequencies it names. Those
-// lists name transmitters far away too, and a frequency used here by one
-// programme is often used elsewhere by another, so a frequency heard here
-// always goes by what was heard, and only one never heard here goes by the
-// lists, with all the programmes that name it.
-const STORE = "webfm-stations", STORE_VERSION = 1;
-var heard = new Map(), programmes = new Map(), favorites = [];
-
-function load_stations() {
-	try {
-		const data = JSON.parse(localStorage.getItem(STORE) || "{}");
-			// another format, from a later version say: not misread, ignored
-		if (data.v != STORE_VERSION)
-			return;
-		heard = new Map(Object.entries(data.heard || {}));
-		programmes = new Map(Object.entries(data.programmes || {}));
-		favorites = data.favorites || [];
-	} catch (e) {
-		console.log("no stations kept: " + e);
-	}
-}
-
-function save_stations() {
-	try {
-		localStorage.setItem(STORE, JSON.stringify({ v: STORE_VERSION, heard: Object.fromEntries(heard),
-			programmes: Object.fromEntries(programmes), favorites: favorites }));
-	} catch (e) {
-		console.log("stations not kept: " + e);
-	}
-}
-
-function pi_hex(pi) {
-	return pi.toString(16).toUpperCase().padStart(4, "0");
-}
-
-	// only with a sure PI and the name complete, so a weak signal does not
-	// leave a wrong one behind
-function remember_name(state) {
-	const name = state.ps.trim();
-	if (!state.synced || !name || state.pi == null)
-		return;
-	const f = (current_freq / 1e6).toFixed(1);
-	const pi = pi_hex(state.pi);
-	const old = heard.get(f), prog = programmes.get(pi);
-	const af = state.af.length ? [...state.af].sort((a, b) => a - b) : prog ? prog.af : [];
-	const changed = !old || old.pi != pi || old.ps != name || !prog || prog.ps != name || prog.af.join() != af.join();
-	heard.set(f, { pi: pi, ps: name, time: Date.now() });
-		// keeping what else is kept for it, its RDS of last time
-	programmes.set(pi, Object.assign(prog || {}, { ps: name, af: af }));
-	if (changed) {
-		save_stations();
-		show_names();
-		show_favorites();
-	}
-}
-
-	// the name at a frequency: heard here, or else those that name it in their lists
-function name_at(f) {
-	const h = heard.get(f);
-	if (h)
-		return { text: h.ps, heard: true, title: h.ps + ", PI " + h.pi + ", heard on " + f + " MHz" };
-	const claims = [];
-	for (const [pi, p] of programmes)
-		if (p.af.includes(f))
-			claims.push(p);
-	if (!claims.length)
-		return null;
-	const names = [...new Set(claims.map(p => p.ps))];
-	return { text: names.join(" / "), heard: false,
-		title: "not heard here yet, named as another frequency by " + names.join(", ") };
-}
-
-// over the RF spectrum, at the pixel of each frequency in view, a click tunes there.
-// Each label stays the same element, only moved, so a click does not get lost.
-const name_labels = new Map();
-
-function show_names() {
-	const box = document.getElementById("rf-names");
-	const freqs = new Set(heard.keys());
-	for (const p of programmes.values())
-		p.af.forEach(f => freqs.add(f));
-	for (const [f, span] of name_labels)
-		if (!freqs.has(f)) {
-			span.remove();
-			name_labels.delete(f);
-		}
-	for (const f of freqs) {
-		const pos = 0.5 + (f * 1e6 - dongle_freq) / sample_rate;
-		let span = name_labels.get(f);
-		if (!span) {
-			span = document.createElement("span");
-				// not the start of a drag of the spectrum
-			span.onmousedown = e => e.stopPropagation();
-			span.onclick = () => send("tune", Math.round(f * 10) * 100000);
-			box.appendChild(span);
-			name_labels.set(f, span);
-		}
-		const name = name_at(f);
-		span.hidden = pos < 0.02 || pos > 0.98 || !name;
-		if (!name)
-			continue;
-		span.style.left = canvas_pad + pos * canvas_width + "px";
-		span.textContent = name.text;
-		span.title = name.title + ", click to tune";
-		span.classList.toggle("claimed", !name.heard);
-	}
-}
-
-// favorite stations: a button for each, with its name as last heard
-function add_favorite() {
-	const f = (current_freq / 1e6).toFixed(1);
-	if (!favorites.includes(f)) {
-		favorites.push(f);
-		favorites.sort((a, b) => a - b);
-		save_stations();
-	}
-	show_favorites();
-}
-
-// Each button stays the same element, only its text and state change, as
-// the names keep arriving right after tuning, and a button built anew
-// between pressing and releasing it loses the click.
-const favorite_items = new Map();
-
-function show_favorites() {
-	const box = document.getElementById("favorites");
-	const tuned = (current_freq / 1e6).toFixed(1);
-	for (const [f, item] of favorite_items)
-		if (!favorites.includes(f)) {
-			item.remove();
-			favorite_items.delete(f);
-		}
-	for (const f of favorites) {
-		let item = favorite_items.get(f);
-		if (!item) {
-			item = document.createElement("span");
-			item.className = "favorite";
-			const tune = document.createElement("button");
-			tune.title = "tune to " + f + " MHz";
-			tune.onclick = () => send("tune", Math.round(f * 10) * 100000);
-			const remove = document.createElement("button");
-			remove.textContent = "\u00d7";
-			remove.title = "remove " + f + " MHz from the favorites";
-			remove.onclick = () => {
-				favorites = favorites.filter(x => x != f);
-				save_stations();
-				show_favorites();
-			};
-			item.append(tune, remove);
-			favorite_items.set(f, item);
-		}
-			// in order, moving only what is out of place
-		if (box.children[favorites.indexOf(f)] != item)
-			box.insertBefore(item, box.children[favorites.indexOf(f)] || null);
-		const name = name_at(f);
-		const tune = item.firstChild;
-		const text = (name ? name.text + " " : "") + f;
-		if (tune.textContent != text)
-			tune.textContent = text;
-		tune.disabled = f == tuned;
-	}
-	document.getElementById("favorite-add").disabled = favorites.includes(tuned);
-}
-
-	// for moving house, or a list gone wrong: forget all heard, and the gains
-	// found at each frequency, as they depend on where we are too, but keep
-	// the favorites
-function forget_stations() {
-	if (!confirm("Forget all stations heard, their lists of frequencies and the gains found for each? The favorites stay."))
-		return;
-	heard.clear();
-	programmes.clear();
-	save_stations();
-	delete settings.agc_at;
-	save_settings({});
-	show_names();
-	show_favorites();
-}
-
-// a button for each frequency of the programme, kept across tuning
-// until another programme shows up, so hopping between them keeps the list.
-// Another programme is a list without any of these, not another PI, as a PI
-// from a weak signal can come out wrong.
-const af_known = new Set();
-const af_buttons = new Map();
-
-function show_af(state) {
-	if (state.af.length && !state.af.some(f => af_known.has(f)))
-		af_known.clear();
-		// a programme known from an earlier visit, but not this one
-	const known = state.pi != null && programmes.get(pi_hex(state.pi));
-	if (known && known.af.length && !known.af.some(f => af_known.has(f)))
-		af_known.clear();
-	const tuned = (current_freq / 1e6).toFixed(1);
-		// tuned away from the programme, by dragging say
-	if (state.pi == null && af_known.size && !af_known.has(tuned))
-		af_known.clear();
-		// the frequency it was found on too, to hop back, and what the
-		// programme named on an earlier visit, until its list arrives
-	const prog = state.pi != null && programmes.get(pi_hex(state.pi));
-	const af = state.af.length ? state.af : prog ? prog.af : [];
-	if (state.pi != null && af.length) {
-		af.forEach(f => af_known.add(f));
-		af_known.add(tuned);
-	}
-	const list = [...af_known].sort((a, b) => a - b);
-	const box = document.getElementById("rds-af");
-		// each button stays the same element, as the list arrives right after
-		// tuning, and a button built anew between pressing and releasing it
-		// loses the click
-	for (const [f, button] of af_buttons)
-		if (!af_known.has(f)) {
-			button.remove();
-			af_buttons.delete(f);
-		}
-	if (!list.length) {
-		box.replaceChildren();
-		af_buttons.clear();
-		return;
-	}
-	if (box.firstChild == null || box.firstChild.nodeType != Node.TEXT_NODE)
-		box.prepend("also on");
-	if (box.lastChild.nodeType != Node.TEXT_NODE || box.lastChild.textContent != "MHz")
-		box.append("MHz");
-	list.forEach((f, i) => {
-		let button = af_buttons.get(f);
-		if (!button) {
-			button = document.createElement("button");
-			button.textContent = f;
-			button.onclick = () => send("tune", Math.round(f * 10) * 100000);
-			af_buttons.set(f, button);
-		}
-			// after the text, in order
-		if (box.childNodes[i + 1] != button)
-			box.insertBefore(button, box.childNodes[i + 1]);
-		button.disabled = f == tuned;
+function listen_to(mask) {
+	listening = mask;
+	cards.forEach((card, i) => {
+		card.hear.checked = mask >> i & 1;
+		card.box.classList.toggle("off", !(mask >> i & 1));
 	});
+	send("channels", mask);
+	save_settings({ channels: mask });
 }
 
-// the RDS log: every group, as lines of text, and how often each type came since the last tuning
-const log_lines = [];
-const log_seen = new Set();
-var log_counts = new Map();
-var log_timer;
-
-function two(x, n = 2) {
-	return String(x).padStart(n, "0");
+function change_squelch() {
+	const dB = Number(document.getElementById("squelch").value);
+	document.getElementById("squelch-value").textContent = dB ? dB + " dB" : "open";
+	for (const card of cards)
+		card.mark.style.left = 100 * dB / METER + "%";
+	send("squelch", dB);
+	save_settings({ squelch: dB });
 }
 
-function add_log(entry) {
-	const now = new Date();
-	const time = two(now.getHours()) + ":" + two(now.getMinutes()) + ":" + two(now.getSeconds()) + "." + two(now.getMilliseconds(), 3);
-	let line, fresh = true;
-	if (entry.event) {
-		const what = {
-			reset: "tuned to " + ((entry.freq || current_freq) / 1e6).toFixed(3) + " MHz",
-			synced: "synced",
-			lost: "lost sync"
-		}[entry.event];
-		line = time + "  \u2500\u2500 " + what;
-		if (entry.event == "reset") {
-			log_counts = new Map();
-			log_seen.clear();
-				// one line while dragging the spectrum
-			const last = log_lines[log_lines.length - 1];
-			if (last && last.reset)
-				log_lines.pop();
-		}
-	} else {
-		const blocks = entry.blocks.map((b, i) => entry.valid[i] ? b.toString(16).toUpperCase().padStart(4, "0") + (entry.valid[i] < 3 ? "*" : " ") : "---- ").join("");
-		const name = entry.name || "??";
-		const body = name.padEnd(4) + blocks + " " + entry.notes.join(" \u00b7 ");
-		fresh = !log_seen.has(body);
-		log_seen.add(body);
-		line = time + "  " + body;
-		if (entry.name)
-			log_counts.set(name, (log_counts.get(name) || 0) + 1);
-	}
-	log_lines.push({ text: line, fresh: fresh, reset: entry.event == "reset" });
-	if (log_lines.length > 100000)
-		log_lines.splice(0, 10000);
-	if (!log_timer)
-		log_timer = setTimeout(show_log, 250);
+function change_mix() {
+	const v = Number(document.getElementById("mix").value);
+	send("mix", v);
+	save_settings({ mix: v });
 }
 
-function show_log() {
-	log_timer = undefined;
-	const order = name => parseInt(name) * 2 + (name.endsWith("B") ? 1 : 0);
-	document.getElementById("rds-counts").textContent = [...log_counts].sort((a, b) => order(a[0]) - order(b[0]))
-		.map(([name, n]) => name + " " + n).join(" \u00b7 ");
-	if (document.getElementById("rds-pause").checked)
-		return;
-	const fresh_only = document.getElementById("rds-new").checked;
-	const shown = [];
-	for (let i = log_lines.length - 1; i >= 0 && shown.length < 500; --i)
-		if (!fresh_only || log_lines[i].fresh)
-			shown.push(log_lines[i].text);
-	const pre = document.getElementById("rds-log");
-	const bottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 4;
-	pre.textContent = shown.reverse().join("\n");
-	if (bottom)
-		pre.scrollTop = pre.scrollHeight;
+function change_spread() {
+	const on = document.getElementById("spread").checked;
+	send("spread", Number(on));
+	save_settings({ spread: on });
 }
 
-	// off by default: then the worker does not even send the groups
-function toggle_log() {
-	const on = document.getElementById("rds-log-on").checked;
-	document.getElementById("rds-log-box").hidden = !on;
-	send("log", on);
-	save_settings({ log: on });
-	if (on)
-		show_log();
+var ppm = 0;
+
+function change_ppm(v) {
+	v = v === "" ? NaN : Number(v);
+	if (Math.abs(v) <= 200)
+		ppm = Math.round(v * 100) / 100;
+	document.getElementById("ppm-input").value = ppm;
+	send("ppm", ppm);
+	save_settings({ ppm: ppm });
+		// measured with the old one
+	for (const card of cards)
+		card.align.style.visibility = "hidden";
 }
 
-function clear_log() {
-	log_lines.length = 0;
-	log_seen.clear();
-	log_counts = new Map();
-	show_log();
-}
-
-function save_log() {
-	const blob = new Blob([log_lines.map(l => l.text).join("\n") + "\n"], { type: "text/plain" });
-	const link = document.createElement("a");
-	link.href = URL.createObjectURL(blob);
-	link.download = "rds-log.txt";
-	link.click();
-	setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+	// the carrier is where the dongle has the channel, and off by so much: the
+	// correction that has the channel right there
+function align(i) {
+	const freq = channel_freq(i);
+	change_ppm((freq / (freq / (1 + ppm * 1e-6) + cards[i].off) - 1) * 1e6);
 }
 
 function record_iq() {
@@ -915,18 +428,9 @@ function save_iq(r) {
 	button.textContent = "record IQ";
 	const link = document.createElement("a");
 	link.href = URL.createObjectURL(new Blob([r.data]));
-	link.download = "webfm-" + Math.round(r.freq) + "Hz-gain" + r.gain + "dB" + (r.changed ? "-changed" : "") + ".iq";
+	link.download = "pmr446-" + Math.round(r.freq) + "Hz-gain" + r.gain + "dB" + (r.changed ? "-changed" : "") + ".iq";
 	link.click();
 	setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-}
-
-function change_type(v) {
-	send("type", Number(v));
-}
-
-function change_region(v) {
-	send("region", Number(v));
-	show_rds(rds_state);
 }
 
 function change_rf_top(v) {
@@ -934,13 +438,13 @@ function change_rf_top(v) {
 	send("rf_top", Number(v));
 }
 
-function change_mpx_top(v) {
-	document.getElementById("mpx-top-value").textContent = v + " dB";
-	send("mpx_top", Number(v));
+function change_band_top(v) {
+	document.getElementById("band-top-value").textContent = v + " dB";
+	send("band_top", Number(v));
 }
 
 change_rf_top(document.getElementById("rf-top").value);
-change_mpx_top(document.getElementById("mpx-top").value);
+change_band_top(document.getElementById("band-top").value);
 
 function toggle_rainbow() {
 	send("rainbow");
@@ -974,18 +478,15 @@ const rf_centre = axis("rf-axis", [
 	[0.5 + 0.5 / rf_span, "+0.5 MHz"], [0.5 + 1 / rf_span, "+1 MHz"]
 ])[2];
 
-const mpx_span = 102.4;
-axis("mpx-axis", [
-	[0, "0"], [7.5 / mpx_span, "L+R"], [19 / mpx_span, "19 kHz pilot"], [38 / mpx_span, "38 kHz L\u2212R"],
-	[57 / mpx_span, "57 kHz RDS"], [76 / mpx_span, "76 kHz"], [100 / mpx_span, "100 kHz"]
-]);
+	// the number of each channel under it, in the 240 kHz of the picture
+axis("band-axis", Array.from({ length: CHANNELS }, (_, i) => [0.5 + (channel_freq(i) - BAND) / 240000, i + 1]));
 
 var gains = [];
 
-// the settings kept across reloads: the frequency, and the gain, by dB, not
-// by index, so they fit another tuner too, as manual and as the automatic
-// gain found last, so it starts where it was instead of searching again
-const SETTINGS = "webfm-settings", SETTINGS_VERSION = 1;
+// the settings kept across reloads: the gain by dB, not by index, so it fits
+// another tuner too, as manual and as the automatic gain found last, so it
+// starts where it was instead of searching again
+const SETTINGS = "pmr446-settings", SETTINGS_VERSION = 1;
 var settings = { v: SETTINGS_VERSION };
 
 function load_settings() {
@@ -998,17 +499,21 @@ function load_settings() {
 	}
 	if (settings.auto != undefined)
 		document.getElementById("gain-auto").checked = settings.auto;
-	if (settings.log) {
-		document.getElementById("rds-log-on").checked = true;
-		document.getElementById("rds-log-box").hidden = false;
-		send("log", true);
-	}
-	if (settings.freq) {
-		current_freq = settings.freq;
-		rf_centre.textContent = (current_freq / 1e6).toFixed(3) + " MHz";
-		send("tune", settings.freq);
-	}
-	show_freq();
+	if (settings.squelch != undefined)
+		document.getElementById("squelch").value = settings.squelch;
+	if (settings.mix != undefined)
+		document.getElementById("mix").value = settings.mix;
+	if (settings.spread != undefined)
+		document.getElementById("spread").checked = settings.spread;
+	change_squelch();
+	change_mix();
+	change_spread();
+	listen_to(settings.channels != undefined ? settings.channels : ALL);
+	change_ppm(settings.ppm != undefined ? settings.ppm : 0);
+	if (settings.dongle)
+		dongle_freq = settings.dongle;
+	rf_centre.textContent = (dongle_freq / 1e6).toFixed(3) + " MHz";
+	send("dongle", dongle_freq);
 }
 
 function save_settings(change) {
@@ -1034,10 +539,8 @@ function init_gain(list) {
 	slider.max = gains.length - 1;
 		// keep the gain when changing to another tuner, or from the last visit
 	slider.value = last == undefined ? gains.length >> 1 : gain_index(last);
-	const f = (current_freq / 1e6).toFixed(1);
-	const start = settings.agc_at && settings.agc_at[f] != undefined ? settings.agc_at[f] : settings.agc;
-	if (start != undefined)
-		send("agc_start", gain_index(start));
+	if (settings.agc != undefined)
+		send("agc_start", gain_index(settings.agc));
 	change_gain();
 }
 
@@ -1049,43 +552,12 @@ function change_gain() {
 	save_settings(auto ? { auto: true } : { auto: false, gain: gains[index] });
 }
 
-	// the automatic gain found at each frequency, in steps of 0.1 MHz, so
-	// tuning back starts there instead of searching again: the gain depends
-	// on all the stations in the 2.4 MHz around, so on where we are tuned.
-	// Only once tuned there for a while, not while dragging past.
-const AGC_SETTLED = 3000;
-var tuned_since = performance.now();
-
 function show_agc(index) {
 	if (!document.getElementById("gain-auto").checked)
 		return;
 	document.getElementById("gain-slider").value = index;
 	document.getElementById("gain-value").textContent = "auto, " + gains[index] + " dB";
-	const change = { agc: gains[index] };
-	if (performance.now() - tuned_since >= AGC_SETTLED) {
-		const at = Object.assign({}, settings.agc_at);
-		at[(current_freq / 1e6).toFixed(1)] = gains[index];
-		change.agc_at = at;
-	}
-	save_settings(change);
-}
-
-	// a later step of the automatic gain, after settling, counts too
-setInterval(() => {
-	if (connected && document.getElementById("gain-auto").checked && gains.length &&
-			performance.now() - tuned_since >= AGC_SETTLED) {
-		const f = (current_freq / 1e6).toFixed(1);
-		const dB = gains[Number(document.getElementById("gain-slider").value)];
-		if (!settings.agc_at || settings.agc_at[f] != dB)
-			save_settings({ agc_at: Object.assign({}, settings.agc_at, { [f]: dB }) });
-	}
-}, 1000);
-
-function jump_agc() {
-	const f = (current_freq / 1e6).toFixed(1);
-	const dB = settings.agc_at && settings.agc_at[f];
-	if (dB != undefined && document.getElementById("gain-auto").checked && gains.length)
-		send("agc_jump", gain_index(dB));
+	save_settings({ agc: gains[index] });
 }
 
 function manual_gain() {
@@ -1093,50 +565,26 @@ function manual_gain() {
 	change_gain();
 }
 
-// Dragging the station's rectangle in the RF spectrum or the waterfall
-// tunes, the rectangle following the mouse, and once it would leave the
-// band it stays at the edge and the dongle moves along. Dragging anything else moves the
-// dongle, and the spectrum with the rectangle follows the mouse: the
-// station stays, and the dongle only goes where the station is within
-// station_fit of its centre, its IF filter still within the dongle's band,
-// so the rectangle stops at the edge, until
-// back in range.
+// Dragging the RF spectrum or its waterfall moves the dongle, and what is in there
+// follows the mouse, with the band, which stays inside: at the edge the dongle
+// stops until the mouse is back in range.
 var drag = null;
-	// from the worker, for the bandwidth of the station
-var station_fit = 1100000;
+	// from the worker
+var dongle_fit = 1080000;
 
-// the FM band, and tuning to a frequency, typed in MHz, or in steps of
-// 0.1 MHz from the nearest one, by buttons, arrow keys or the mouse wheel
-const BAND_LOW = 87500000, BAND_HIGH = 108000000;
-
-	// stepping again before the tuner got there goes on from where it is
-	// going, not from where it still is
-var last_request = { freq: 0, time: -1e9 };
-
-function request_tune(freq) {
-	last_request = { freq: freq, time: performance.now() };
-	send("tune", freq);
-}
-
-function tune_to(mhz) {
-	const freq = Math.round(Number(String(mhz).replace(",", ".")) * 100) * 10000;
-		// outside the band, or no number: back to the tuned one
-	if (!(freq >= BAND_LOW && freq <= BAND_HIGH)) {
-		show_freq(true);
-		return;
-	}
-	request_tune(freq);
-}
-
-	// too far for the station to stay, it comes along, so only within the FM band
+	// too far for the band to stay: as far as it goes
 function tune_dongle(mhz) {
 	const freq = Math.round(Number(String(mhz).replace(",", ".")) * 1000) * 1000;
-	const stays = Math.abs(freq - current_freq) <= station_fit;
-	if (!(stays || freq >= BAND_LOW && freq <= BAND_HIGH)) {
+	if (!(Math.abs(freq - BAND) <= sample_rate)) {
 		show_dongle(true);
 		return;
 	}
-	send("tune_dongle", freq);
+	send("dongle", freq);
+	keep_dongle(freq);
+}
+
+function keep_dongle(freq) {
+	save_settings({ dongle: Math.min(Math.max(freq, BAND - dongle_fit), BAND + dongle_fit) });
 }
 
 function show_dongle(always) {
@@ -1145,99 +593,38 @@ function show_dongle(always) {
 		input.value = (tuner_freq / 1e6).toFixed(3);
 }
 
-function step_freq(steps) {
-	const from = performance.now() - last_request.time < 1000 ? last_request.freq : current_freq;
-	const freq = (Math.round(from / 100000) + steps) * 100000;
-	request_tune(Math.min(Math.max(freq, BAND_LOW), BAND_HIGH));
-}
-
-	// not while typing in it
-function show_freq(always) {
-	const input = document.getElementById("freq-input");
-	if (always || document.activeElement != input)
-		input.value = (current_freq / 1e6).toFixed(Math.round(current_freq / 10000) % 10 ? 2 : 1);
-}
-
-document.addEventListener("keydown", e => {
-	const tag = document.activeElement && document.activeElement.tagName;
-	if (tag == "INPUT" || tag == "SELECT" || tag == "TEXTAREA" || e.ctrlKey || e.altKey || e.metaKey)
+function drag_start(e) {
+	if (!connected)
 		return;
-	if (e.key == "ArrowLeft" || e.key == "ArrowRight") {
-		step_freq((e.key == "ArrowLeft" ? -1 : 1) * (e.shiftKey ? 10 : 1));
-		e.preventDefault();
-	}
-});
-
-document.getElementById("rf-names").addEventListener("wheel", e => {
-	if (!e.deltaY)
-		return;
-	step_freq(e.deltaY > 0 ? -1 : 1);
-	e.preventDefault();
-}, { passive: false });
-
-	// while dragging the dongle moved: go on from the new carrier, the
-	// rectangle from where it is now, and the spectrum by as much as it
-	// moved, so what is under the mouse stays there
-function drag_moved(dongle) {
-	const moved = dongle - drag.dongle;
-	if (!moved)
-		return;
-	if (drag.station_only)
-		drag.x = drag.last_x;
-	else
-		drag.x -= moved / drag.hz_per_px;
-	drag.station = current_freq;
-	drag.dongle = dongle;
-}
-
-function mouseMove(e) {
-	if (!drag)
-		return;
-	drag.last_x = e.clientX;
-	const hz = (e.clientX - drag.x) * drag.hz_per_px;
-	if (drag.station_only) {
-		const freq = Math.min(Math.max(drag.station + hz, BAND_LOW), BAND_HIGH);
-		if (Math.abs(freq - current_freq) > freq_spacing)
-			send("slide", Math.round(freq));
-		return;
-	}
-	const dongle = Math.min(Math.max(drag.dongle - hz, drag.station - station_fit), drag.station + station_fit);
-	if (Math.abs(dongle - drag.sent) < freq_spacing)
-		return;
-	drag.sent = dongle;
-	send("tune_at", { station: drag.station, dongle: Math.round(dongle) });
-}
-
-	// the position in the 2.4 MHz of the RF spectrum and the waterfall, from 0 to 1, or null elsewhere
-function band_position(e) {
-	const target = e.target.closest && e.target.closest("#rf-names, #spectrogram");
-	const canvas = target && (target.id == "spectrogram" ? target : target.querySelector("canvas"));
-	if (!canvas)
-		return null;
-	const rect = canvas.getBoundingClientRect();
-	const scale = (canvas_width + 2 * canvas_pad) / rect.width;
-	return ((e.clientX - rect.left) * scale - canvas_pad) / canvas_width;
-}
-
-function mouseDown(e) {
-	const pos = band_position(e);
-	const station_pos = 0.5 + (current_freq - dongle_freq) / sample_rate;
-	const canvas = document.getElementById("spectrogram");
-	const scale = canvas.getBoundingClientRect().width / (canvas_width + 2 * canvas_pad) || 1;
-		// at least a few pixels wide to catch, as with NFM
-	const half = Math.max((sample_rate / 2 - station_fit) / sample_rate, 6 / (canvas_width * scale));
-	drag = { x: e.clientX, last_x: e.clientX, station: current_freq, dongle: dongle_freq, sent: dongle_freq,
-		hz_per_px: freq_spacing / scale,
-		station_only: pos != null && Math.abs(pos - station_pos) <= half };
+	const scale = e.target.getBoundingClientRect().width / (canvas_width + 2 * canvas_pad) || 1;
+	drag = { x: e.clientX, dongle: dongle_freq, sent: dongle_freq, hz_per_px: freq_spacing / scale };
+	e.target.setPointerCapture(e.pointerId);
 		// no text selection while dragging
 	e.preventDefault();
 }
 
-function mouseUp(e) {
+function drag_move(e) {
+	if (!drag)
+		return;
+	const dongle = Math.min(Math.max(drag.dongle - (e.clientX - drag.x) * drag.hz_per_px, BAND - dongle_fit), BAND + dongle_fit);
+	if (Math.abs(dongle - drag.sent) < freq_spacing)
+		return;
+	drag.sent = dongle;
+	send("drag", Math.round(dongle));
+}
+
+function drag_end() {
+	if (drag && drag.sent != drag.dongle)
+		keep_dongle(Math.round(drag.sent));
 	drag = null;
 }
-	// let go outside too
-document.addEventListener("mouseup", mouseUp);
+
+for (const canvas of document.querySelectorAll("canvas.wide")) {
+	canvas.style.touchAction = "pan-y";
+	canvas.onpointerdown = drag_start;
+	canvas.onpointermove = drag_move;
+	canvas.onpointerup = canvas.onpointercancel = drag_end;
+}
 
 function toggle_device(button) {
 	start_audio();
@@ -1288,9 +675,6 @@ dark_scheme.addEventListener("change", e => set_dark_mode(e.matches));
 set_dark_mode(dark_scheme.matches);
 
 load_settings();
-load_stations();
-show_names();
-show_favorites();
 
 </script>
 </body>

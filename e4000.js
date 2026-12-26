@@ -102,13 +102,14 @@ function E4000(i2c) {
 			.then(() => setPll(freq));
 	}
 
-	// TODO: make it generic .. hand-picked filters for VHF2 here
+	// TODO: make it generic .. hand-picked filters for UHF around 446 MHz here
 	function setMux(freq) {
-			// set the band
+			// set the band, UHF, from zero, as rtl-sdr found gaps otherwise
 		return i2c.writeReg(E4K_REG_BIAS, 3)
 			.then(() => i2c.writeRegMask(E4K_REG_SYNTH1, 0x00, 0x06))
-			// select and set proper RF filter
-			.then(() => i2c.writeRegMask(E4K_REG_FILT1, 0x00, 0x0f));
+			.then(() => i2c.writeRegMask(E4K_REG_SYNTH1, 0x04, 0x06))
+			// select and set proper RF filter: 450 MHz
+			.then(() => i2c.writeRegMask(E4K_REG_FILT1, 0x04, 0x0f));
 	}
 
 	function setPll(freq) {

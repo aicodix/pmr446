@@ -17,8 +17,8 @@ import { BLAKE2s } from "./blake2s.js";
 
 /* the files the page runs from, version.js last */
 export const page_files = [
-	"index.html", "worker.js", "audio.js", "e4000.js", "r820t.js", "rtl2832u.js", "rds.js",
-	"webfm.wasm", "blake2s.js", "version.js"
+	"index.html", "worker.js", "audio.js", "e4000.js", "r820t.js", "rtl2832u.js",
+	"pmr446.wasm", "blake2s.js", "version.js"
 ];
 
 /* the first 4 bytes of BLAKE2s-256 over each name, a zero byte, its length as u32 little endian and its bytes, as 8 hex digits */

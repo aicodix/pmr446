@@ -1,0 +1,1225 @@
+/*
+Every channel of PMR446 at once, from an RTL-SDR dongle, in WebAssembly
+
+Copyright 2019 Ahmet Inan <inan@aicodix.de>
+*/
+
+#include "quirks.hh"
+#include "atan2.hh"
+#include "complex.hh"
+#include "pmr446.hh"
+#include "log2.hh"
+#include "fft.hh"
+#include "fmd.hh"
+#include "window.hh"
+#include "filter.hh"
+#include "movext.hh"
+
+typedef DSP::Complex<float> cmplx;
+
+static const int SAMPLES = 32768;
+static const int BINS = 1024;
+static const int INPUT = 32768;
+unsigned char buffer[2 * INPUT];
+cmplx samples[SAMPLES];
+float dB_rf[BINS];
+
+// PMR446: 16 channels of 12.5 kHz from 446.0 to 446.2 MHz, the first one in the
+// middle of its 12.5 kHz at 446.00625 MHz
+static const int CHANNELS = 16, CHANNEL_SPACING = 12500;
+
+// The channelizer: every channel goes from the dongle's rate to a 64th of it,
+// 37.5 kHz, by fast convolution: one FFT over the block and OVERLAP samples
+// before it, the same for all of them, of which each takes only the bins around
+// it, times the filter, and a short FFT back. So the filter can be long, with a
+// linear phase, which the distortion of FM needs, and steep against the channels
+// beside it, and one more channel costs next to nothing.
+static const int DECIMATE = 64;
+static const int OVERLAP = INPUT / 4;
+static const int FRONT_BINS = INPUT + OVERLAP;
+static const int CHANNEL_BINS = FRONT_BINS / DECIMATE;
+static const int CHANNEL = INPUT / DECIMATE;
+DSP::FastFourierTransform<FRONT_BINS, cmplx, -1> front_fwd;
+DSP::FastFourierTransform<CHANNEL_BINS, cmplx, 1> front_bwd;
+// the end of the block before, then this block
+cmplx front_hist[FRONT_BINS];
+cmplx channel_freq[CHANNEL_BINS], channel_time[CHANNEL_BINS];
+
+// The RF spectrum comes from the same FFT: each pixel is the mean power behind a
+// filter of its own, which by Parseval is the power of the bins, weighted by the
+// filter's response, without going back to time. The bins alone would see the
+// block as going around in a circle, and the jump from its end to its start
+// leaks everywhere. So the block has to fade in and out over the overlaps, and
+// as the powers of the fades of two blocks add up to one, every sample counts
+// the same. The channels need the bins without the fades, so they are done after
+// the FFT: a product in time is a convolution in frequency, and as the fades are
+// smooth, FADE_REACH bins to each side are enough for 80 dB.
+static const int PIXEL_BINS = FRONT_BINS / BINS;
+static_assert(PIXEL_BINS * BINS == FRONT_BINS, "a pixel must be a whole number of bins");
+static const int FADE_REACH = 8;
+float fade_freq[FADE_REACH + 1];
+// Hann times a sinc with its cutoff half a pixel away: 6 dB down at the border
+// to the next pixel, 60 dB at its middle and 80 dB half a pixel further
+static const int PIXEL_TAPS = 8 * BINS, PIXEL_REACH = 3 * PIXEL_BINS / 2;
+float pixel_weight[2 * PIXEL_REACH + 1];
+// the power of the bins, from the lowest frequency to the highest, and with
+// room at both ends for what goes around, as the bins themselves
+float bin_power[FRONT_BINS + 2 * PIXEL_REACH];
+cmplx front_ring[FRONT_BINS + 2 * FADE_REACH];
+cmplx *const front_freq = front_ring + FADE_REACH;
+
+bool show_rainbow = true;
+int draw_color = 0;
+int cur_irate = 0;
+// after the channelizer, where the demodulators run
+int cur_srate = 0;
+int cur_opos = 0;
+
+template <typename TYPE, int WIDTH, int HEIGHT>
+struct Image {
+	static const int width = WIDTH;
+	static const int height = HEIGHT;
+	static const int length = WIDTH * HEIGHT;
+	TYPE pixels[length];
+	static TYPE overwrite(int, int, TYPE, TYPE c)
+	{
+		return c;
+	}
+	template <typename OP>
+	void set(int x, int y, TYPE c, OP op)
+	{
+		if (0 <= x && x < width && 0 <= y && y < height)
+			pixels[width * y + x] = op(x, y, pixels[width * y + x], c);
+	}
+	void set(int x, int y, TYPE c)
+	{
+		if (0 <= x && x < width && 0 <= y && y < height)
+			pixels[width * y + x] = c;
+	}
+	template <typename OP>
+	void fill(TYPE c, OP op)
+	{
+		for (int y = 0; y < height; ++y)
+			for (int x = 0; x < width; ++x)
+				pixels[width * y + x] = op(x, y, pixels[width * y + x], c);
+	}
+	void fill(TYPE c)
+	{
+		for (int i = 0; i < length; ++i)
+			pixels[i] = c;
+	}
+	template <typename OP>
+	void vline(int x, TYPE c, OP op)
+	{
+		if (0 <= x && x < width)
+			for (int i = 0; i < height; ++i)
+				set(x, i, c, op);
+	}
+	void vline(int x, TYPE c)
+	{
+		if (0 <= x && x < width)
+			for (int i = 0; i < height; ++i)
+				set(x, i, c);
+	}
+	template <typename OP>
+	void hline(int y, TYPE c, OP op)
+	{
+		if (0 <= y && y < height)
+			for (int i = 0; i < width; ++i)
+				set(i, y, c, op);
+	}
+	void hline(int y, TYPE c)
+	{
+		if (0 <= y && y < height)
+			for (int i = 0; i < width; ++i)
+				set(i, y, c);
+	}
+	// only made for abs(x0-x1) <= 1
+	template <typename OP>
+	void vline(int x0, int y0, int x1, int y1, TYPE c, OP op)
+	{
+		int a0 = min(y0, (y0 + y1) / 2);
+		int a1 = max(y0, (y0 + y1) / 2);
+		for (int y = a0; y <= a1; ++y)
+			set(x0, y, c, op);
+		int b0 = min((y0 + y1) / 2, y1);
+		int b1 = max((y0 + y1) / 2, y1);
+		for (int y = b0; y <= b1; ++y)
+			set(x1, y, c, op);
+	}
+	void vline(int x0, int y0, int x1, int y1, TYPE c)
+	{
+		vline(x0, y0, x1, y1, c, overwrite);
+	}
+	// only made for abs(y0-y1) <= 1
+	template <typename OP>
+	void hline(int x0, int y0, int x1, int y1, TYPE c, OP op)
+	{
+		int a0 = min(x0, (x0 + x1) / 2);
+		int a1 = max(x0, (x0 + x1) / 2);
+		for (int x = a0; x <= a1; ++x)
+			set(x, y0, c, op);
+		int b0 = min((x0 + x1) / 2, x1);
+		int b1 = max((x0 + x1) / 2, x1);
+		for (int x = b0; x <= b1; ++x)
+			set(x, y1, c, op);
+	}
+	void hline(int x0, int y0, int x1, int y1, TYPE c)
+	{
+		hline(x0, y0, x1, y1, c, overwrite);
+	}
+	template <typename OP>
+	void low_angle(int x0, int y0, int x1, int y1, TYPE c, OP op)
+	{
+		int dx = x1 - x0;
+		int dy = y1 - y0;
+		int yi = 1;
+		if (dy < 0) {
+			yi = -1;
+			dy = -dy;
+		}
+		int D = 2 * dy - dx;
+		int y = y0;
+		for (int x = x0; x <= x1; ++x) {
+			set(x, y, c, op);
+			if (D > 0) {
+				y += yi;
+				D -= 2 * dx;
+			}
+			D += 2 * dy;
+		}
+	}
+	template <typename OP>
+	void high_angle(int x0, int y0, int x1, int y1, TYPE c, OP op)
+	{
+		int dx = x1 - x0;
+		int dy = y1 - y0;
+		int xi = 1;
+		if (dx < 0) {
+			xi = -1;
+			dx = -dx;
+		}
+		int D = 2 * dx - dy;
+		int x = x0;
+		for (int y = y0; y <= y1; ++y) {
+			set(x, y, c, op);
+			if (D > 0) {
+				x += xi;
+				D -= 2 * dy;
+			}
+			D += 2 * dx;
+		}
+	}
+	template <typename OP>
+	void line(int x0, int y0, int x1, int y1, TYPE c, OP op)
+	{
+		if (abs(y0 - y1) < abs(x0 - x1)) {
+			if (x0 < x1)
+				low_angle(x0, y0, x1, y1, c, op);
+			else
+				low_angle(x1, y1, x0, y0, c, op);
+		} else {
+			if (y0 < y1)
+				high_angle(x0, y0, x1, y1, c, op);
+			else
+				high_angle(x1, y1, x0, y0, c, op);
+		}
+	}
+	void line(int x0, int y0, int x1, int y1, TYPE c)
+	{
+		line(x0, y0, x1, y1, c, overwrite);
+	}
+};
+
+static const int SCOPE_WIDTH = 256;
+static const int SCOPE_HEIGHT = 256;
+Image<int, SCOPE_WIDTH, SCOPE_HEIGHT> scope;
+
+static const int SPECTRUM_WIDTH = BINS;
+static const int SPECTRUM_HEIGHT = SPECTRUM_WIDTH / 4;
+Image<int, SPECTRUM_WIDTH, SPECTRUM_HEIGHT> spectrum;
+
+static const int SPECTROGRAM_WIDTH = SPECTRUM_WIDTH;
+static const int SPECTROGRAM_HEIGHT = SPECTRUM_HEIGHT;
+Image<int, SPECTROGRAM_WIDTH, SPECTROGRAM_HEIGHT> spectrogram;
+
+// the band, 240 kHz of it: the 16 channels and 20 kHz to each side, four bins of
+// 58.6 Hz a pixel, and its waterfall, a line of which is the mean of four blocks,
+// so it goes back 14 seconds
+static const int BAND_WIDTH = SPECTRUM_WIDTH;
+static const int BAND_HEIGHT = SPECTRUM_HEIGHT;
+Image<int, BAND_WIDTH, BAND_HEIGHT> band;
+Image<int, BAND_WIDTH, BAND_HEIGHT> bandgram;
+static const int BAND_PIXEL = 4, BAND_LINE = 4;
+static const int BAND_BINS = BAND_WIDTH * BAND_PIXEL;
+float band_pwr[BAND_WIDTH], band_sum[BAND_WIDTH];
+int band_lines;
+
+// fixed scales, the top set by a slider, in dB of a full scale tone at the ADC
+static const int RF_SPAN = 80, BAND_SPAN = 80;
+int rf_top = 0, band_top = 0;
+
+// like robusto: the min and max of each bin over the last HOLD updates,
+// at about 73 updates per second with 2.4 MHz about 1.75 seconds
+static const int HOLD = 128;
+typedef DSP::MovMinMax<float, HOLD> Hold;
+Hold rf_hold[BINS], band_hold[BAND_WIDTH];
+// tuner can take longer to settle, more so after a big step, and one block of
+// the old spectrum would stay in the max for all of HOLD. So the holds start
+// over and wait HOLD_SETTLE blocks, about 0.7 seconds, before they show
+// again: while moving, only the current spectrum, as it comes.
+static const int HOLD_SETTLE = 52;
+int hold_wait;
+float dB_low[BINS], dB_high[BINS], band_dB[BAND_WIDTH], band_low[BAND_WIDTH], band_high[BAND_WIDTH];
+
+// a line through the dB values from dB_max at the top to dB_min at the bottom
+template <typename IMAGE>
+// nothing where dB is below -999, as beside a moved RF spectrum
+void curve(IMAGE &image, const float *dB, float dB_min, float dB_max, int color)
+{
+	float scale = (image.height-1) / (dB_min-dB_max);
+	for (int x = 0, j0 = 0; x < image.width; ++x) {
+		int j1 = min(max(int(nearbyint(scale * (dB[x]-dB_max))), 0), image.height-1);
+		if (x && dB[x] >= -999.f && dB[x-1] >= -999.f)
+			image.vline(x-1, j0, x, j1, color);
+		j0 = j1;
+	}
+}
+
+int rgba(float r, float g, float b, float a)
+{
+	r = min(max(r, 0.f), 1.f);
+	g = min(max(g, 0.f), 1.f);
+	b = min(max(b, 0.f), 1.f);
+	a = min(max(a, 0.f), 1.f);
+	r = sqrt(r);
+	g = sqrt(g);
+	b = sqrt(b);
+	//a = sqrt(a);
+	int R = nearbyint(255.f * r);
+	int G = nearbyint(255.f * g);
+	int B = nearbyint(255.f * b);
+	int A = nearbyint(255.f * a);
+	return (A << 24) | (B << 16) | (G << 8) | (R << 0);
+}
+
+int alpha(float a)
+{
+	a = min(max(a, 0.f), 1.f);
+	int A = nearbyint(255.f * a);
+	return A << 24;
+}
+
+int rainbow(float v)
+{
+	v = min(max(v, 0.f), 1.f);
+	float r = 4.f * v - 2.f;
+	float g = 1.f - 4.f * abs(v - .5f);
+	float b = 2.f - 4.f * v;
+	float a = 4.f * v;
+	return rgba(r, g, b, a);
+}
+
+// one line more at the top of a waterfall
+template <typename IMAGE>
+void waterfall(IMAGE &image, const float *dB, float dB_min, float dB_max)
+{
+	for (int j = image.height-1; j; --j)
+		for (int i = 0; i < image.width; ++i)
+			image.pixels[image.width*j+i] = image.pixels[image.width*(j-1)+i];
+	for (int i = 0; i < image.width; ++i) {
+		float v = (dB[i]-dB_min) / (dB_max-dB_min);
+		if (dB[i] < -999.f)
+			image.pixels[i] = 0;
+		else if (show_rainbow)
+			image.pixels[i] = rainbow(v);
+		else
+			image.pixels[i] = alpha(v) | draw_color;
+	}
+}
+
+float decibel(float);
+void setup_spectrum();
+
+void _start()
+{
+	for (int i = 0; i < BINS; ++i) {
+		spectrogram.vline(i, rainbow((float)i/BINS));
+		bandgram.vline(i, rainbow((float)i/BINS));
+	}
+	setup_spectrum();
+}
+
+cmplx convert(unsigned char *inp)
+{
+	float real(inp[0]), imag(inp[1]),
+		bias(127.5), scale(0.0078125);
+	return scale * cmplx(real - bias, imag - bias);
+}
+
+// The band need not be where the dongle is tuned: the channelizer takes the
+// channels from where they are, while the RF spectrum shows the dongle's 2.4 MHz
+// around its centre, with the band as a rectangle and a line at its middle.
+int shift_hz;
+
+// the middle of the band hz above the dongle's centre, or below for a negative hz
+void set_shift(int hz)
+{
+	shift_hz = hz;
+}
+
+// While the dongle moves, the blocks in flight still come from where it was,
+// for about 0.14 s: the RF spectrum, the waterfall and the rectangle are
+// drawn view_hz farther up already, where it is going, so they follow the
+// mouse at once, with nothing where the old blocks have no spectrum.
+// The rectangle is drawn from what the worker set last, marker_hz from the
+// dongle's centre where it is going, not from the shift of the blocks now,
+// so it stays put while the dongle moves along.
+int view_hz, marker_hz;
+
+void moved();
+
+// the holds start over whenever the picture moves, and stay where it stays
+void set_view(int view, int marker)
+{
+	if (view != view_hz)
+		moved();
+	view_hz = view;
+	marker_hz = marker;
+}
+
+// When the blocks from where the dongle went arrive depends on the USB stack,
+// so it is seen in the RF spectrum: after a move by hz, a block looks like the
+// last one before it moved by hz. The worker announces each move as it is made, with
+// the band's shift from there, and the first block that shows it, or a
+// few moves at once, takes their shift and moves the picture back, before the
+// demodulators. A move too small to tell stays until the worker gives up and
+// applies it with apply_moves.
+static const int MOVES = 64;
+int move_hz[MOVES], move_shift[MOVES], moves, moves_seen;
+float dB_last[BINS];
+bool have_last;
+
+void expect_move(int hz, int shift)
+{
+	if (moves < MOVES) {
+		move_hz[moves] = hz;
+		move_shift[moves] = shift;
+		++moves;
+	}
+}
+
+// the band changed by hz while moves are on their way
+void move_band(int hz)
+{
+	for (int i = 0; i < moves; ++i)
+		move_shift[i] += hz;
+}
+
+void apply_moves(int count)
+{
+	count = min(count, moves);
+	if (count <= 0)
+		return;
+	for (int i = 0; i < count; ++i)
+		view_hz -= move_hz[i];
+	set_shift(move_shift[count - 1]);
+	moved();
+	for (int i = count; i < moves; ++i) {
+		move_hz[i - count] = move_hz[i];
+		move_shift[i - count] = move_shift[i];
+	}
+	moves -= count;
+	moves_seen += count;
+	have_last = false;
+}
+
+// how many moves the module took since the last call
+int moves_arrived()
+{
+	int count = moves_seen;
+	moves_seen = 0;
+	return count;
+}
+
+// the mean difference of this block against the last, moved by bins
+float spectrum_difference(int bins)
+{
+	float sum = 0.f;
+	int count = 0;
+	for (int b = BINS / 16; b < BINS - BINS / 16; ++b) {
+		int c = b + bins;
+		if (c >= BINS / 16 && c < BINS - BINS / 16) {
+			sum += abs(dB_rf[b] - dB_last[c]);
+			++count;
+		}
+	}
+	return count > BINS / 4 ? sum / count : 1e9f;
+}
+
+void detect_moves()
+{
+	if (moves && have_last) {
+		float still = spectrum_difference(0);
+		int best = 0, total = 0;
+		float best_difference = still;
+		for (int k = 1; k <= moves; ++k) {
+			total += move_hz[k - 1];
+			int bins = int(nearbyint(float(total) * BINS / cur_irate));
+				// too small to tell from staying
+			if (abs(bins) < 3)
+				continue;
+			float difference = spectrum_difference(bins);
+			if (difference < best_difference) {
+				best_difference = difference;
+				best = k;
+			}
+		}
+		if (best && best_difference < 0.8f * still)
+			apply_moves(best);
+	}
+		// while waiting for a move the last block from before it is kept, as
+		// the move can come in the middle of a block, which looks like neither
+	if (moves && have_last)
+		return;
+	for (int b = 0; b < BINS; ++b)
+		dB_last[b] = dB_rf[b];
+	have_last = true;
+}
+
+// The filter of a channel: flat to 5.5 kHz, as FM with 2.5 kHz of deviation and
+// voice up to 3 kHz needs, and 80 dB down at 7 kHz, where the channel beside it
+// begins. So steep, it needs all of the overlap. Symmetric around zero, so its
+// spectrum is real, and the same for every channel.
+static const int IF_PASS = 5500, IF_STOP = 7000, IF_TAPS = OVERLAP - 1;
+static_assert(IF_TAPS / 2 <= OVERLAP / 2, "the filter must fit in the overlap");
+static const int IF_EDGE = 128;
+static_assert(IF_EDGE < CHANNEL_BINS / 2, "the filter must fit in the short FFT");
+float channel_response[2 * IF_EDGE + 1];
+
+// only while setting up
+cmplx *front_time()
+{
+	static cmplx time[FRONT_BINS];
+	return time;
+}
+
+void channel_filter()
+{
+	DSP::Kaiser<float> window(2.5f);
+	DSP::LowPass2<float> sinc((IF_PASS + IF_STOP) / 20, cur_irate / 10);
+	for (int i = 0; i < FRONT_BINS; ++i)
+		front_time()[i] = cmplx(0.f, 0.f);
+	float sum = 0.f;
+	for (int i = 0; i < IF_TAPS; ++i)
+		sum += window(i, IF_TAPS) * sinc(i, IF_TAPS);
+	for (int i = 0; i < IF_TAPS; ++i)
+		front_time()[(i - IF_TAPS / 2 + FRONT_BINS) % FRONT_BINS] =
+			cmplx(window(i, IF_TAPS) * sinc(i, IF_TAPS) / (sum * FRONT_BINS), 0.f);
+	front_fwd(front_freq, front_time());
+	for (int i = -IF_EDGE; i <= IF_EDGE; ++i)
+		channel_response[IF_EDGE + i] = front_freq[(i + FRONT_BINS) % FRONT_BINS].real();
+}
+
+// the channel around the given bin, turned by tenths of a turn
+const cmplx *channel_take(int bin, int tenths)
+{
+	cmplx turn(DSP::UnitCircle<float>::cos(tenths, 10), DSP::UnitCircle<float>::sin(tenths, 10));
+	for (int i = 0; i < CHANNEL_BINS; ++i)
+		channel_freq[i] = cmplx(0.f, 0.f);
+	for (int i = -IF_EDGE; i <= IF_EDGE; ++i)
+		channel_freq[(i + CHANNEL_BINS) % CHANNEL_BINS] = channel_response[IF_EDGE + i] *
+			(turn * front_freq[(bin + i + 2 * FRONT_BINS) % FRONT_BINS]);
+	front_bwd(channel_time, channel_freq);
+		// half of the overlap before and half after are for the filter
+	return channel_time + OVERLAP / 2 / DECIMATE;
+}
+
+void setup_spectrum()
+{
+	cmplx *time = front_time();
+		// the fades, symmetric around the middle, so their spectrum is real
+	for (int i = 0; i < FRONT_BINS; ++i) {
+		int k = min(min(i, FRONT_BINS - i), OVERLAP);
+		float s = DSP::UnitCircle<float>::sin(k, 4 * OVERLAP);
+		// a quarter of a turn at most, in small steps
+		int n = nearbyint(s * s * (1 << 24));
+		time[i] = cmplx(DSP::UnitCircle<float>::sin(n, 1 << 26) / FRONT_BINS, 0.f);
+	}
+	front_fwd(front_freq, time);
+	for (int i = 0; i <= FADE_REACH; ++i)
+		fade_freq[i] = front_freq[i].real();
+		// the filter of a pixel
+	DSP::Hann<float> hann;
+	DSP::LowPass2<float> sinc(1, 2 * BINS);
+	float sum = 0.f;
+	for (int i = 0; i < PIXEL_TAPS; ++i)
+		sum += hann(i, PIXEL_TAPS) * sinc(i, PIXEL_TAPS);
+	for (int i = 0; i < FRONT_BINS; ++i)
+		time[i] = cmplx(i < PIXEL_TAPS ? hann(i, PIXEL_TAPS) * sinc(i, PIXEL_TAPS) / sum : 0.f, 0.f);
+	front_fwd(front_freq, time);
+		// scaled, so a tone of amplitude one gives a pixel of power one: the
+		// power of the fades adds up to INPUT samples
+	for (int i = -PIXEL_REACH; i <= PIXEL_REACH; ++i)
+		pixel_weight[PIXEL_REACH + i] = norm(front_freq[abs(i)]) / (float(FRONT_BINS) * INPUT);
+}
+
+void measure_spectrum()
+{
+	for (int i = 0; i < FADE_REACH; ++i) {
+		front_ring[i] = front_ring[FRONT_BINS + i];
+		front_ring[FRONT_BINS + FADE_REACH + i] = front_freq[i];
+	}
+	float *power = bin_power + PIXEL_REACH;
+	for (int i = 0; i < FRONT_BINS; ++i) {
+		const cmplx *bin = front_freq + (i + FRONT_BINS / 2) % FRONT_BINS;
+		cmplx sum = fade_freq[0] * bin[0];
+		for (int k = 1; k <= FADE_REACH; ++k)
+			sum += fade_freq[k] * (bin[-k] + bin[k]);
+		power[i] = norm(sum);
+	}
+	for (int i = 0; i < PIXEL_REACH; ++i) {
+		bin_power[i] = bin_power[FRONT_BINS + i];
+		power[FRONT_BINS + i] = power[i];
+	}
+	for (int b = 0; b < BINS; ++b) {
+		float sum = 0.f;
+		for (int i = 0; i <= 2 * PIXEL_REACH; ++i)
+			sum += pixel_weight[i] * bin_power[PIXEL_BINS * b + i];
+		dB_rf[b] = decibel(sum + 1e-30f);
+	}
+}
+
+// Each channel has its own demodulator and squelch, which run all the time,
+// whether someone listens or not.
+//
+// The squelch looks at the carrier: FM has a constant envelope and noise has not,
+// so from the mean of the power and of its square come the power of the carrier
+// and that of the noise in the channel, without knowing the level of either,
+// whatever is said, and the same for digital voice. A strong station nearby that
+// raises the noise in the other channels does not open them.
+//
+// It takes OPEN_BLOCKS good blocks in a row to open and CLOSE_BLOCKS bad ones to
+// close, 13.7 ms each. The audio waits for DELAY blocks, so when it opens, nothing
+// of the beginning is lost, and when it closes, the noise after the end was never
+// played, as those blocks are taken back.
+//
+// The last sidebands of a strong station reach over the edge of the channels beside
+// it, and a single one of them is as constant as a carrier. But it is much weaker
+// than the station and off towards it, and that together does not open a channel.
+static const int OPEN_BLOCKS = 2, CLOSE_BLOCKS = 3, DELAY = 3, BLOCKS = DELAY + 1;
+static_assert(CLOSE_BLOCKS <= DELAY && OPEN_BLOCKS <= DELAY, "too late to take the blocks back");
+static const int DEVIATION = 2500;
+// 25 dB weaker, and off by the full deviation
+static constexpr float STRAY_POWER = 316.f, STRAY_OFFSET = 1.f;
+struct Channel
+{
+	DSP::FMD3<cmplx> demod;
+	// where the oscillator is at the first sample a block gives, in tenths of a turn
+	int turn;
+	bool open;
+	int good, bad;
+	// the last blocks, the oldest is the next to play
+	float audio[BLOCKS][CHANNEL];
+	float mean[BLOCKS];
+	bool voice[BLOCKS];
+	// how far the carrier is off, as part of the deviation: a running mean at first
+	float offset;
+	int count;
+	// the same as the block played before had it
+	float bias;
+	// from zero, silent, to FADE
+	int gain;
+	// of the block now
+	float power_now, carrier_now, noise_now, error;
+	// smoothed, for the page
+	float power, carrier, offset_hz;
+	// where this channel sits between left and right
+	float left, right;
+};
+Channel channels[CHANNELS];
+int block_pos;
+// the carrier over the noise at which the squelch opens and closes, zero is always open
+float squelch_open, squelch_close;
+unsigned channels_on = 0xffff;
+// all the open channels together, or only one of them until it closes
+bool mix_all = true;
+bool spread = true;
+int held = -1;
+static const int FADE = CHANNEL / 2;
+// for the page: open, heard, dB of the carrier over the noise, dB of a full
+// scale tone, and Hz the carrier is off
+static const int VALUES = 5;
+float channel_info[CHANNELS][VALUES];
+
+// Voice from 300 Hz to 3 kHz, the subtones of CTCSS up to 254 Hz 60 dB down, and the
+// de-emphasis, for all the channels at once, as they are added up before: left as
+// the real part and right as the imaginary one, which a real filter keeps apart.
+// The hop is 20 ms, a whole number of samples for the sound card, and the inverse
+// FFT gives its rate right away.
+static const int AUDIO_BINS = 3000, AUDIO_HOP = AUDIO_BINS / 4;
+static const int AUDIO_OVERLAP = AUDIO_BINS - AUDIO_HOP;
+static const int AUDIO_TAPS = 2049;
+static const int AUDIO_LOW = 285, AUDIO_HIGH = 3100;
+// bins of 12.5 Hz, up to 3250 Hz
+static const int AUDIO_EDGE = 260;
+DSP::FastFourierTransform<AUDIO_BINS, cmplx, -1> audio_fwd;
+DSP::FastFourierTransform<3840, cmplx, 1> audio_bwd48;
+DSP::FastFourierTransform<3528, cmplx, 1> audio_bwd44;
+cmplx audio_time[AUDIO_BINS], audio_freq[AUDIO_BINS];
+cmplx audio_in[3840], audio_out[3840];
+cmplx audio_response[2 * AUDIO_EDGE + 1];
+int audio_pos = AUDIO_OVERLAP;
+int audio_size = 3840;
+// a tone of 1 kHz at full deviation
+static constexpr float AUDIO_GAIN = 0.5f;
+
+void audio_filter()
+{
+	DSP::Kaiser<float> window(1.8f);
+	DSP::LowPass2<float> low(AUDIO_LOW, cur_srate), high(AUDIO_HIGH, cur_srate);
+	float sum_low = 0.f, sum_high = 0.f;
+	for (int i = 0; i < AUDIO_TAPS; ++i) {
+		sum_low += window(i, AUDIO_TAPS) * low(i, AUDIO_TAPS);
+		sum_high += window(i, AUDIO_TAPS) * high(i, AUDIO_TAPS);
+	}
+	for (int i = 0; i < AUDIO_TAPS; ++i)
+		audio_time[(i - AUDIO_TAPS / 2 + AUDIO_BINS) % AUDIO_BINS] =
+			cmplx(window(i, AUDIO_TAPS) * (high(i, AUDIO_TAPS) / sum_high - low(i, AUDIO_TAPS) / sum_low) / AUDIO_BINS, 0.f);
+	audio_fwd(audio_freq, audio_time);
+	for (int i = 0; i < AUDIO_BINS; ++i)
+		audio_time[i] = cmplx(0.f, 0.f);
+		// the radios raise the treble by 6 dB per octave over all of the voice,
+		// so an RC with its knee below that takes it back
+	const float knee = 200.f;
+	float norm = AUDIO_GAIN * sqrt(1.f + (1000.f / knee) * (1000.f / knee));
+	for (int i = -AUDIO_EDGE; i <= AUDIO_EDGE; ++i) {
+		float x = float(i) * cur_srate / AUDIO_BINS / knee;
+		audio_response[AUDIO_EDGE + i] = (norm * audio_freq[abs(i)].real() / (1.f + x * x)) * cmplx(1.f, -x);
+	}
+}
+
+void produce_audio()
+{
+	audio_fwd(audio_freq, audio_time);
+	for (int i = AUDIO_EDGE; i < audio_size - AUDIO_EDGE; ++i)
+		audio_in[i] = cmplx(0.f, 0.f);
+	for (int i = -AUDIO_EDGE; i <= AUDIO_EDGE; ++i)
+		audio_in[(i + audio_size) % audio_size] = audio_response[AUDIO_EDGE + i] * audio_freq[(i + AUDIO_BINS) % AUDIO_BINS];
+	if (audio_size == 3528)
+		audio_bwd44(audio_out, audio_in);
+	else
+		audio_bwd48(audio_out, audio_in);
+		// half of the overlap before and half after are for the filter
+	for (int i = audio_size * 3 / 8; i < audio_size * 5 / 8; ++i) {
+		samples[cur_opos] = audio_out[i];
+		cur_opos = min(cur_opos+1, SAMPLES-1);
+	}
+}
+
+float decibel(float power)
+{
+	// 10*l(2)/l(10)
+	return 3.010299956639812f * DSP::log2(power);
+}
+
+// the nearest bin to a channel, and how far that is from it
+int channel_bin(int c, float *error)
+{
+	const float spacing = float(cur_irate) / FRONT_BINS;
+	float hz = shift_hz + (2 * c - CHANNELS + 1) * (CHANNEL_SPACING / 2);
+	int bin = nearbyint(hz / spacing);
+	*error = bin * spacing - hz;
+	return bin;
+}
+
+void channel_block(int c)
+{
+	Channel &ch = channels[c];
+	int bin = channel_bin(c, &ch.error);
+		// so the oscillator goes on from block to block, also when the shift
+		// changes: a tenth of a turn per bin over half of the overlap, where
+		// the output starts, and eight over the block, the other way around
+	int tenths = ((bin - ch.turn) % 10 + 10) % 10;
+	ch.turn = ((ch.turn + 8 * bin) % 10 + 10) % 10;
+	const cmplx *iq = channel_take(bin, tenths);
+	float *audio = ch.audio[block_pos];
+	float power = 0.f, square = 0.f, mean = 0.f;
+	for (int i = 0; i < CHANNEL; ++i) {
+		float p = norm(iq[i]);
+		power += p;
+		square += p * p;
+		audio[i] = ch.demod(iq[i]);
+		mean += audio[i];
+	}
+	power /= CHANNEL;
+	square /= CHANNEL;
+	mean /= CHANNEL;
+	ch.mean[block_pos] = mean;
+	ch.power_now = power;
+	ch.carrier_now = min(sqrt(max(2.f * power * power - square, 0.f)), power);
+		// no better than 60 dB, and never zero
+	ch.noise_now = max(power - ch.carrier_now, 1e-6f * power) + 1e-20f;
+	ch.power = DSP::lerp(ch.power, power, 0.3f);
+	ch.carrier = DSP::lerp(ch.carrier, ch.carrier_now, 0.3f);
+}
+
+bool channel_stray(int c)
+{
+	const Channel &ch = channels[c];
+	float limit = STRAY_POWER * ch.power_now, mean = ch.mean[block_pos];
+	return (c > 0 && channels[c - 1].power_now > limit && mean < -STRAY_OFFSET) ||
+		(c < CHANNELS - 1 && channels[c + 1].power_now > limit && mean > STRAY_OFFSET);
+}
+
+void channel_squelch(int c)
+{
+	Channel &ch = channels[c];
+	float mean = ch.mean[block_pos];
+	float carrier = squelch_open > 0.f && channel_stray(c) ? 0.f : ch.carrier_now, noise = ch.noise_now;
+	ch.voice[block_pos] = ch.open;
+	if (ch.open) {
+		ch.bad = carrier < squelch_close * noise ? ch.bad + 1 : 0;
+		if (ch.bad >= CLOSE_BLOCKS) {
+			ch.open = false;
+			ch.good = 0;
+			for (int i = 0; i < CLOSE_BLOCKS; ++i)
+				ch.voice[(block_pos + BLOCKS - i) % BLOCKS] = false;
+		} else if (!ch.bad) {
+			ch.count = min(ch.count + 1, 40);
+			ch.offset = DSP::lerp(ch.offset, mean, 1.f / ch.count);
+		}
+	} else {
+		ch.good = carrier >= squelch_open * noise ? ch.good + 1 : 0;
+		if (ch.good >= OPEN_BLOCKS) {
+			ch.open = true;
+			ch.bad = 0;
+			ch.count = OPEN_BLOCKS;
+			ch.offset = 0.f;
+			for (int i = 0; i < OPEN_BLOCKS; ++i) {
+				ch.voice[(block_pos + BLOCKS - i) % BLOCKS] = true;
+				ch.offset += ch.mean[(block_pos + BLOCKS - i) % BLOCKS] / OPEN_BLOCKS;
+			}
+		}
+	}
+	if (ch.open)
+		ch.offset_hz = DEVIATION * ch.offset + ch.error;
+}
+
+void mix_channels()
+{
+	static cmplx mixed[CHANNEL];
+	for (int i = 0; i < CHANNEL; ++i)
+		mixed[i] = cmplx(0.f, 0.f);
+		// the block to play and the one after it
+	int now = (block_pos + 1) % BLOCKS, next = (block_pos + 2) % BLOCKS;
+	auto wanted = [now](int c) { return channels[c].voice[now] && (channels_on >> c & 1); };
+	if (mix_all) {
+		held = -1;
+	} else if (held < 0 || !wanted(held)) {
+			// the next one after the last, so a busy one doesn't keep the others out
+		int last = held < 0 ? CHANNELS - 1 : held;
+		held = -1;
+		for (int i = 1; i <= CHANNELS && held < 0; ++i)
+			if (wanted((last + i) % CHANNELS))
+				held = (last + i) % CHANNELS;
+	}
+	for (int c = 0; c < CHANNELS; ++c) {
+		Channel &ch = channels[c];
+		bool play = wanted(c) && (mix_all || c == held);
+		bool goes_on = play && ch.voice[next];
+		channel_info[c][1] = play;
+		if (!play && !ch.gain)
+			continue;
+			// the DC of a carrier that is off would thump when fading
+		if (!ch.gain)
+			ch.bias = ch.offset;
+		float step = (ch.offset - ch.bias) / CHANNEL;
+		cmplx pan = spread ? cmplx(ch.left, ch.right) : cmplx(DSP::Const<float>::InvSqrtTwo(), DSP::Const<float>::InvSqrtTwo());
+		for (int i = 0; i < CHANNEL; ++i) {
+			bool on = i < CHANNEL - FADE ? play : goes_on;
+			ch.gain = min(max(ch.gain + (on ? 1 : -1), 0), FADE);
+			float x = float(ch.gain) / FADE;
+			ch.bias += step;
+			mixed[i] += (x * x * (3.f - 2.f * x) * (ch.audio[now][i] - ch.bias)) * pan;
+		}
+	}
+	for (int i = 0; i < CHANNEL; ++i) {
+		audio_time[audio_pos] = mixed[i];
+		if (++audio_pos >= AUDIO_BINS) {
+			produce_audio();
+			for (int k = 0; k < AUDIO_OVERLAP; ++k)
+				audio_time[k] = audio_time[AUDIO_HOP + k];
+			audio_pos = AUDIO_OVERLAP;
+		}
+	}
+}
+
+void produce_output()
+{
+	block_pos = (block_pos + 1) % BLOCKS;
+	for (int c = 0; c < CHANNELS; ++c)
+		channel_block(c);
+	for (int c = 0; c < CHANNELS; ++c)
+		channel_squelch(c);
+	mix_channels();
+	for (int c = 0; c < CHANNELS; ++c) {
+		const Channel &ch = channels[c];
+		channel_info[c][0] = ch.open;
+		channel_info[c][2] = decibel(ch.carrier + 1e-20f) - decibel(max(ch.power - ch.carrier, 0.f) + 1e-20f);
+		channel_info[c][3] = decibel(ch.power + 1e-20f);
+		channel_info[c][4] = ch.offset_hz;
+	}
+}
+
+// the band from the bins of the RF spectrum, scaled so a tone of amplitude one
+// gives a power of one, smoothed over about 40 ms
+void measure_band()
+{
+	const float scale = 1.f / (float(FRONT_BINS) * INPUT);
+	int first = FRONT_BINS / 2 + int(nearbyint(float(shift_hz) * (float(FRONT_BINS) / cur_irate))) - BAND_BINS / 2;
+	bool line = ++band_lines >= BAND_LINE;
+	for (int x = 0; x < BAND_WIDTH; ++x) {
+		float sum = 0.f;
+		for (int i = 0; i < BAND_PIXEL; ++i) {
+			int k = first + BAND_PIXEL * x + i;
+			if (k >= 0 && k < FRONT_BINS)
+				sum += bin_power[PIXEL_REACH + k];
+		}
+		sum *= scale;
+		band_pwr[x] = DSP::lerp(band_pwr[x], sum, 0.25f);
+		band_sum[x] += sum / BAND_LINE;
+		if (line) {
+			band_dB[x] = decibel(band_sum[x] + 1e-30f);
+			band_sum[x] = 0.f;
+		}
+	}
+	if (line) {
+		band_lines = 0;
+		waterfall(bandgram, band_dB, band_top - BAND_SPAN, band_top);
+	}
+}
+
+void draw_band()
+{
+	float dB_max = band_top, dB_min = band_top - BAND_SPAN;
+	band.fill(draw_color);
+		// the borders of the channels, and the open ones shaded, the heard ones darker
+	auto border = [](int c) {
+		return BAND_WIDTH / 2 + int(nearbyint((c - CHANNELS / 2) * CHANNEL_SPACING * (float(FRONT_BINS) / BAND_PIXEL / cur_irate)));
+	};
+
+	for (int c = 0; c < CHANNELS; ++c)
+		if (channels[c].open)
+			for (int x = border(c); x < border(c + 1); ++x)
+				band.vline(x, channel_info[c][1] > 0.f ? 0x607f7f7f : 0x207f7f7f);
+	for (int c = 0; c <= CHANNELS; ++c)
+		band.vline(border(c), 0xff7f7f7f);
+	for (int x = 0; x < BAND_WIDTH; ++x) {
+		band_dB[x] = decibel(band_pwr[x] + 1e-30f);
+		if (hold_wait <= 0) {
+			band_hold[x](band_dB[x]);
+			band_low[x] = band_hold[x].minimum();
+			band_high[x] = band_hold[x].maximum();
+		}
+	}
+	if (hold_wait <= 0) {
+		curve(band, band_low, dB_min, dB_max, 0x80000000 | draw_color);
+		curve(band, band_high, dB_min, dB_max, 0x80000000 | draw_color);
+	}
+	curve(band, band_dB, dB_min, dB_max, 0xff000000 | draw_color);
+}
+
+void process_input()
+{
+	for (int i = 0; i < OVERLAP; ++i)
+		front_hist[i] = front_hist[INPUT + i];
+	for (int i = 0; i < INPUT; ++i)
+		front_hist[OVERLAP + i] = convert(buffer + 2 * i);
+	front_fwd(front_freq, front_hist);
+		// the RF spectrum first, to see whether the dongle moved, before the channels
+	measure_spectrum();
+	detect_moves();
+	produce_output();
+	measure_band();
+	draw_band();
+	scope.fill(draw_color);
+	spectrum.fill(draw_color);
+	for (int i = 0; i < INPUT; ++i) {
+		int real(buffer[2*i+0]), imag(buffer[2*i+1]);
+		scope.pixels[scope.width*imag+real] = 0xff000000 | draw_color;
+	}
+	if (view_hz) {
+		int offset = int(nearbyint(float(view_hz) * BINS / cur_irate));
+		static float dB_moved[BINS];
+		for (int b = 0; b < BINS; ++b)
+			dB_moved[b] = b + offset >= 0 && b + offset < BINS ? dB_rf[b + offset] : -1000.f;
+		for (int b = 0; b < BINS; ++b)
+			dB_rf[b] = dB_moved[b];
+	}
+	bool settled = hold_wait <= 0;
+	for (int b = 0; b < BINS && settled; ++b) {
+		rf_hold[b](dB_rf[b]);
+		dB_low[b] = rf_hold[b].minimum();
+		dB_high[b] = rf_hold[b].maximum();
+	}
+	if (hold_wait > 0)
+		--hold_wait;
+	float dB_max = rf_top, dB_min = rf_top - RF_SPAN;
+		// the band: its channels faintly, its middle as a line
+	int band_bin = BINS/2 + int(nearbyint(float(marker_hz) * BINS / cur_irate));
+	int band_half = int(nearbyint(float(CHANNELS / 2 * CHANNEL_SPACING) * BINS / cur_irate));
+	for (int b = band_bin - band_half; b <= band_bin + band_half; ++b)
+		spectrum.vline(b, 0x207f7f7f);
+	spectrum.vline(band_bin, 0xff7f7f7f);
+		// min and max dimmed, the current spectrum on top
+	if (settled) {
+		curve(spectrum, dB_low, dB_min, dB_max, 0x80000000 | draw_color);
+		curve(spectrum, dB_high, dB_min, dB_max, 0x80000000 | draw_color);
+	}
+	curve(spectrum, dB_rf, dB_min, dB_max, 0xff000000 | draw_color);
+	waterfall(spectrogram, dB_rf, dB_min, dB_max);
+}
+
+// the dongle moved: the holds of the RF spectrum start over, hidden until
+// they have enough of the new spectrum, as while sliding
+void moved()
+{
+	hold_wait = HOLD_SETTLE;
+	for (Hold &hold: rf_hold)
+		hold = Hold();
+}
+
+// the band is somewhere else, after another correction of the crystal
+void tuned()
+{
+	moved();
+	for (Hold &hold: band_hold)
+		hold = Hold();
+}
+
+void change_rf_top(int dB)
+{
+	rf_top = dB;
+}
+
+void change_band_top(int dB)
+{
+	band_top = dB;
+}
+
+// how far the picture of the band reaches either side of its middle, in Hz
+int band_reach()
+{
+	return BAND_BINS / 2 * (cur_irate / 100) / (FRONT_BINS / 100);
+}
+
+// in dB of the carrier over the noise, zero is always open: it closes 3 dB below
+void change_squelch(int dB)
+{
+	squelch_open = squelch_close = 0.f;
+	if (dB <= 0)
+		return;
+	squelch_open = 1.f;
+	for (int i = 0; i < dB; ++i)
+		squelch_open *= 1.2589254f;
+	squelch_close = 0.5f * squelch_open;
+}
+
+// a bit for each channel to listen to
+void change_channels(int mask)
+{
+	channels_on = mask;
+}
+
+// 1: all the open channels together, 0: one at a time
+void change_mix(int all)
+{
+	mix_all = all;
+}
+
+// 1: the channels from left to right, 0: all in the middle
+void change_spread(int on)
+{
+	spread = on;
+}
+
+int channel_count()
+{
+	return CHANNELS;
+}
+
+int channel_values()
+{
+	return VALUES;
+}
+
+float *channel_pointer()
+{
+	return channel_info[0];
+}
+
+void consumed_output(int len)
+{
+	len = min(len, cur_opos);
+	cur_opos -= len;
+	for (int i = 0; i < cur_opos; ++i)
+		samples[i] = samples[i+len];
+}
+
+int output_count()
+{
+	return cur_opos;
+}
+
+void change_irate(int rate)
+{
+	cur_irate = rate;
+	cur_srate = rate / DECIMATE;
+	channel_filter();
+	audio_filter();
+	for (int c = 0; c < CHANNELS; ++c) {
+		channels[c].demod.bandwidth(2.f * DEVIATION / cur_srate);
+			// not all the way to the side, and as loud everywhere
+		int n = 1 + 2 * c;
+		channels[c].left = DSP::UnitCircle<float>::cos(n, 8 * CHANNELS);
+		channels[c].right = DSP::UnitCircle<float>::sin(n, 8 * CHANNELS);
+	}
+	change_squelch(10);
+}
+
+void change_orate(int rate)
+{
+		// 44.1 or 48 kHz, the page asks for no other
+	audio_size = rate == 44100 ? 3528 : 3840;
+}
+
+void toggle_rainbow()
+{
+	show_rainbow = !show_rainbow;
+}
+
+void change_color(int color)
+{
+	draw_color = 0x00ffffff & color;
+}
+
+int input_length()
+{
+	return INPUT;
+}
+
+unsigned char *input_pointer()
+{
+	return buffer;
+}
+
+int output_length()
+{
+	return SAMPLES;
+}
+
+float *output_pointer()
+{
+	return reinterpret_cast<float *>(samples);
+}
+
+int scope_length()
+{
+	return scope.length;
+}
+
+int scope_width()
+{
+	return scope.width;
+}
+
+int scope_height()
+{
+	return scope.height;
+}
+
+int *scope_pointer()
+{
+	return scope.pixels;
+}
+
+int spectrum_length()
+{
+	return spectrum.length;
+}
+
+int spectrum_width()
+{
+	return spectrum.width;
+}
+
+int spectrum_height()
+{
+	return spectrum.height;
+}
+
+int *spectrum_pointer()
+{
+	return spectrum.pixels;
+}
+
+int spectrogram_length()
+{
+	return spectrogram.length;
+}
+
+int spectrogram_width()
+{
+	return spectrogram.width;
+}
+
+int spectrogram_height()
+{
+	return spectrogram.height;
+}
+
+int *spectrogram_pointer()
+{
+	return spectrogram.pixels;
+}
+
+int band_length()
+{
+	return band.length;
+}
+
+int band_width()
+{
+	return band.width;
+}
+
+int band_height()
+{
+	return band.height;
+}
+
+int *band_pointer()
+{
+	return band.pixels;
+}
+
+int bandgram_length()
+{
+	return bandgram.length;
+}
+
+int bandgram_width()
+{
+	return bandgram.width;
+}
+
+int bandgram_height()
+{
+	return bandgram.height;
+}
+
+int *bandgram_pointer()
+{
+	return bandgram.pixels;
+}

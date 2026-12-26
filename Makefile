@@ -1,20 +1,20 @@
 
-# WebUSB and WebAssembly RTL-SDR Example
+# PMR446 scanner
 # Copyright 2019 Ahmet Inan <inan@aicodix.de>
 
 DSP ?= $(HOME)/dsp
-CODE ?= $(HOME)/code
 
 CXXFLAGS = -ffreestanding -fvisibility=hidden --target=wasm32 -mbulk-memory
 LDFLAGS = -nostdlib -Wl,--export-dynamic,--export=__wasm_call_ctors
 
 CXXFLAGS += -std=c++17 -W -Wall -O3 -ffast-math -fno-exceptions -fno-rtti
-CXXFLAGS += -Iquirks -I$(DSP) -I$(CODE)
+CXXFLAGS += -I$(DSP)
 
-webfm.wasm: webfm.cc webfm.hh quirks.hh quirks/initializer_list
-	clang++ $(CXXFLAGS) $(LDFLAGS) -o webfm.wasm webfm.cc
+pmr446.wasm: pmr446.cc pmr446.hh quirks.hh
+	clang++ $(CXXFLAGS) $(LDFLAGS) -o pmr446.wasm pmr446.cc
 
 .PHONY: check
 
 check:
 	node check_version.mjs
+	node check_channels.mjs

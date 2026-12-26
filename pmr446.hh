@@ -1,5 +1,5 @@
 /*
-WebUSB and WebAssembly RTL-SDR Example
+Every channel of PMR446 at once, from an RTL-SDR dongle, in WebAssembly
 
 Copyright 2019 Ahmet Inan <inan@aicodix.de>
 */
@@ -33,18 +33,6 @@ __attribute__((visibility("default")))
 unsigned char *input_pointer();
 
 __attribute__((visibility("default")))
-void consumed_output(int);
-
-__attribute__((visibility("default")))
-void tuned();
-
-__attribute__((visibility("default")))
-void change_rf_top(int);
-
-__attribute__((visibility("default")))
-void change_mpx_top(int);
-
-__attribute__((visibility("default")))
 int output_length();
 
 __attribute__((visibility("default")))
@@ -54,22 +42,46 @@ __attribute__((visibility("default")))
 float *output_pointer();
 
 __attribute__((visibility("default")))
-void change_region(int);
+void consumed_output(int);
 
 __attribute__((visibility("default")))
-void change_type(int);
+void change_rf_top(int);
 
 __attribute__((visibility("default")))
-int blend_width();
+void change_band_top(int);
 
 __attribute__((visibility("default")))
-int station_cutoff();
+void change_squelch(int);
 
 __attribute__((visibility("default")))
-void set_shift(int);
+void change_channels(int);
+
+__attribute__((visibility("default")))
+void change_mix(int);
+
+__attribute__((visibility("default")))
+void change_spread(int);
+
+__attribute__((visibility("default")))
+int channel_count();
+
+__attribute__((visibility("default")))
+int channel_values();
+
+__attribute__((visibility("default")))
+float *channel_pointer();
+
+__attribute__((visibility("default")))
+int band_reach();
+
+__attribute__((visibility("default")))
+void tuned();
 
 __attribute__((visibility("default")))
 void moved();
+
+__attribute__((visibility("default")))
+void set_shift(int);
 
 __attribute__((visibility("default")))
 void set_view(int, int);
@@ -78,28 +90,13 @@ __attribute__((visibility("default")))
 void expect_move(int, int);
 
 __attribute__((visibility("default")))
-void move_station(int);
+void move_band(int);
 
 __attribute__((visibility("default")))
 void apply_moves(int);
 
 __attribute__((visibility("default")))
 int moves_arrived();
-
-__attribute__((visibility("default")))
-int rds_count_bits();
-
-__attribute__((visibility("default")))
-signed char *rds_pointer();
-
-__attribute__((visibility("default")))
-void rds_clear();
-
-__attribute__((visibility("default")))
-signed char *rds_block_pointer();
-
-__attribute__((visibility("default")))
-int rds_decode(int, int, int, int);
 
 __attribute__((visibility("default")))
 int scope_length();
@@ -138,40 +135,28 @@ __attribute__((visibility("default")))
 int *spectrogram_pointer();
 
 __attribute__((visibility("default")))
-int multiplex_length();
+int band_length();
 
 __attribute__((visibility("default")))
-int multiplex_width();
+int band_width();
 
 __attribute__((visibility("default")))
-int multiplex_height();
+int band_height();
 
 __attribute__((visibility("default")))
-int * multiplex_pointer();
+int *band_pointer();
 
 __attribute__((visibility("default")))
-int constellation_length();
+int bandgram_length();
 
 __attribute__((visibility("default")))
-int constellation_width();
+int bandgram_width();
 
 __attribute__((visibility("default")))
-int constellation_height();
+int bandgram_height();
 
 __attribute__((visibility("default")))
-int * constellation_pointer();
-
-__attribute__((visibility("default")))
-int stereo_length();
-
-__attribute__((visibility("default")))
-int stereo_width();
-
-__attribute__((visibility("default")))
-int stereo_height();
-
-__attribute__((visibility("default")))
-int * stereo_pointer();
+int *bandgram_pointer();
 
 }
 

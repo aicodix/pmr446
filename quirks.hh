@@ -1,5 +1,5 @@
 /*
-WebUSB and WebAssembly RTL-SDR Example
+Quirks for building without the standard library
 
 Copyright 2019 Ahmet Inan <inan@aicodix.de>
 */
@@ -52,23 +52,6 @@ struct less { constexpr bool operator () (const T &a, const T &b) const { return
 
 template <typename T>
 struct greater { constexpr bool operator () (const T &a, const T &b) const { return a > b; } };
-
-// for osd.hh of the code library
-using ::abs;
-
-template <typename T>
-constexpr const T &max(const T &a, const T &b) { return a < b ? b : a; }
-
-template <typename T>
-void swap(T &a, T &b) { T t = a; a = b; b = t; }
-
-// only declared, for the debugging output in osd.hh, which never runs
-struct ostream {
-	template <typename T>
-	ostream &operator << (const T &) { return *this; }
-};
-extern ostream cerr;
-ostream &endl(ostream &);
 
 }
 

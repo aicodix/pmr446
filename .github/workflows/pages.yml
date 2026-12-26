@@ -25,7 +25,7 @@ jobs:
       - name: Collect site
         run: |
           mkdir site
-          cp index.html *.js webfm.wasm webfm.cc webfm.hh quirks.hh Makefile LICENSE site/
+          cp index.html *.js pmr446.wasm pmr446.cc pmr446.hh quirks.hh Makefile LICENSE site/
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site

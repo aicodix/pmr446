@@ -7,7 +7,7 @@ Copyright 2019 Ahmet Inan <inan@aicodix.de>
 	// load the files the page fingerprinted, not older ones from the cache
 const version = location.search;
 
-importScripts("e4000.js" + version, "r820t.js" + version, "rtl2832u.js" + version, "rds.js" + version);
+importScripts("e4000.js" + version, "r820t.js" + version, "rtl2832u.js" + version);
 
 const sample_rate = 2400000;
 const transfers = 10;
@@ -20,21 +20,7 @@ var wasm, input, audio;
 var rtl, device;
 var connected = false;
 var session = 0;
-var width_count = 0;
-const rds_log = [];
-var log_on = false;
-const rds = RDS(state => post("rds", state),
-	entry => log_on && rds_log.push(entry.event == "reset" ? { event: "reset", freq: current_freq } : entry),
-	(soft, first, second, first_known, second_known) => {
-		new Int8Array(wasm.memory.buffer, wasm.rds_block_pointer(), 26).set(soft);
-		return wasm.rds_decode(first, second, first_known, second_known);
-	});
-
-function flush_rds_log() {
-	if (rds_log.length)
-		post("rds_log", rds_log.splice(0));
-}
-var current_freq = 106400000;
+var info_count = 0;
 var gains = [];
 	// a recording of the raw samples, as rtl_sdr writes them: 8-bit I and Q
 var recording;
@@ -54,11 +40,11 @@ function handle_error(e) {
 }
 
 	// revalidate, as an old cached module would not match this worker
-const ready = WebAssembly.instantiateStreaming(fetch("webfm.wasm" + version, {cache: "no-cache"}))
+const ready = WebAssembly.instantiateStreaming(fetch("pmr446.wasm" + version, {cache: "no-cache"}))
 	.then(obj => {
 		wasm = obj.instance.exports;
 		if (typeof wasm.output_count != "function")
-			throw "Old webfm.wasm, please rebuild it";
+			throw "Old pmr446.wasm, please rebuild it";
 		wasm.__wasm_call_ctors();
 		wasm._start();
 		wasm.change_irate(sample_rate);
@@ -72,9 +58,8 @@ function init(value) {
 		image(value.scope, wasm.scope_pointer(), wasm.scope_width(), wasm.scope_height()),
 		image(value.spectrum, wasm.spectrum_pointer(), wasm.spectrum_width(), wasm.spectrum_height()),
 		image(value.spectrogram, wasm.spectrogram_pointer(), wasm.spectrogram_width(), wasm.spectrogram_height()),
-		image(value.stereo, wasm.stereo_pointer(), wasm.stereo_width(), wasm.stereo_height()),
-		image(value.constellation, wasm.constellation_pointer(), wasm.constellation_width(), wasm.constellation_height()),
-		image(value.multiplex, wasm.multiplex_pointer(), wasm.multiplex_width(), wasm.multiplex_height())
+		image(value.band, wasm.band_pointer(), wasm.band_width(), wasm.band_height()),
+		image(value.bandgram, wasm.bandgram_pointer(), wasm.bandgram_width(), wasm.bandgram_height())
 	];
 	const frame = self.requestAnimationFrame ?
 		f => self.requestAnimationFrame(f) : f => setTimeout(f, 16);
@@ -108,17 +93,9 @@ function feed(id) {
 			shift_block();
 			wasm.process_input();
 			send_audio();
-			if (++width_count >= 16) {
-				width_count = 0;
-				post("width", wasm.blend_width());
-			}
-			const count = wasm.rds_count_bits();
-			if (count) {
-				const bits = new Int8Array(wasm.memory.buffer, wasm.rds_pointer(), count);
-				for (const soft of bits.slice())
-					rds.bit(soft);
-				wasm.rds_clear();
-				flush_rds_log();
+			if (++info_count >= 4) {
+				info_count = 0;
+				post_channels();
 			}
 		} catch (e) {
 			handle_error(e);
@@ -128,6 +105,16 @@ function feed(id) {
 		if (id == session)
 			setTimeout(() => feed(id), 20);
 	});
+}
+
+	// what the module knows of each channel, 18 times a second
+function post_channels() {
+	const values = wasm.channel_values();
+	const all = new Float32Array(wasm.memory.buffer, wasm.channel_pointer(), wasm.channel_count() * values);
+	post("channels", Array.from({length: wasm.channel_count()}, (_, i) => {
+		const [open, heard, snr, level, off] = all.subarray(i * values);
+		return { open: !!open, heard: !!heard, snr: snr, level: level, off: off };
+	}));
 }
 
 function send_audio() {
@@ -165,7 +152,7 @@ function connect(manual) {
 				.then(() => {
 					connected = true;
 					post("connected", true);
-					tune(current_freq);
+					move_dongle(near_band(to_dongle(dongle_start)));
 					gains = rtl.getGains();
 					agc_index = gains.length >> 1;
 					post("gains", gains);
@@ -180,14 +167,12 @@ function connect(manual) {
 function stop(text) {
 	connected = false;
 	++session;
-	freq_next = gain_next = undefined;
-	dongle_freq = module_station = dongle_target = data_dongle = dongle_desired = null;
+	dongle_next = gain_next = undefined;
+	dongle_freq = module_band = dongle_target = data_dongle = dongle_desired = null;
 	clearTimeout(follow_timer);
 	follow_timer = null;
 	shifts_pending = [];
 	recording = undefined;
-	rds.reset();
-	flush_rds_log();
 	post("connected", false);
 	update_status(text);
 }
@@ -206,97 +191,61 @@ if (navigator.usb) {
 	});
 }
 
+// The band stays, PMR446 around its middle, and only the dongle moves: the module
+// takes the channels from where they are in the dongle's 2.4 MHz. So the dongle can
+// be anywhere near, as long as all of the band is in there, best with the band
+// neither in its middle, where there is a spike of DC, nor at the edges.
+const BAND = 446100000;
+
+// The crystal of the dongle is off by some parts per million, and at 446 MHz
+// 28 ppm are a whole channel. All the frequencies in here are as the dongle counts
+// them, where the band is a little beside where it really is, and only the
+// messages from and to the page have the true ones.
+var ppm = 0;
+var band_freq = BAND;
+const to_dongle = freq => freq / (1 + ppm * 1e-6);
+const from_dongle = freq => freq * (1 + ppm * 1e-6);
+
+function band_fit() {
+	return sample_rate / 2 - wasm.band_reach();
+}
+
+	// the closest to it with all of the band in there
+function near_band(dongle) {
+	return Math.round(Math.min(Math.max(dongle, band_freq - band_fit()), band_freq + band_fit()));
+}
+
 var freq_busy = false;
-var freq_next;
-
-// The station and the dongle: the module shifts the station from where the
-// dongle is to the middle. A new station whose IF filter is still within the
-// dongle's band, station_fit() from its centre, 1.1 MHz with WFM, only moves
-// the shift, without tuning. One beyond, typed, stepped to or clicked,
-// takes the dongle there, with the station in its middle, and only dragging
-// the rectangle takes the dongle along with the station at the edge.
-// Otherwise the dongle only moves when told to.
-function station_fit() {
-	return sample_rate / 2 - wasm.station_cutoff();
-}
+var dongle_next;
 var dongle_freq = null;
+	// where to go when connecting, the true frequency
+var dongle_start = 445600000;
 
-// typed, stepped to or clicked
-function tune(freq) {
-	const shown = connected ? shown_dongle() : null;
-	if (connected && (shown == null || Math.abs(freq - shown) > station_fit()))
-		centre(freq);
-	else
-		slide(freq);
-}
-
-// both there, the station in the middle
-function centre(freq) {
-	current_freq = freq;
-	rds.reset();
-	flush_rds_log();
-	dongle_desired = null;
-	move_dongle(freq, freq);
-}
-
-// dragged
-function slide(freq) {
-	current_freq = freq;
-	if (!connected)
-		return;
-		// maybe another station
-	rds.reset();
-	flush_rds_log();
-	const shown = shown_dongle();
-	if (!freq_busy && dongle_freq != null && Math.abs(freq - dongle_freq) <= station_fit()) {
-		set_station(freq);
-	} else {
-			// the picture follows, the dongle when the mouse rests
-		dongle_desired = Math.abs(freq - shown) <= station_fit() ? shown : freq - Math.sign(freq - shown) * station_fit();
-		post("freq", freq);
-		post_dongle();
-		drag_move();
-	}
-}
-
-// the dongle typed: there at once, however small the move. The station stays
-// if it fits in the band there, and otherwise comes along to the middle.
+// typed: there at once, however small the move
 function tune_dongle(freq) {
+	dongle_start = freq;
 	if (!connected)
 		return;
-	if (Math.abs(freq - current_freq) > station_fit()) {
-		centre(freq);
-		return;
-	}
 	dongle_desired = null;
-	move_dongle(current_freq, freq);
+	move_dongle(near_band(to_dongle(freq)));
 }
 
-// The dongle beside the station, as dragged: the same station, and no
-// farther than it fits. The picture moves what it has with the mouse at
-// once, and the dongle follows every FOLLOW ms while it is MIN_MOVE or more
-// from where the mouse wants it, as clearly as the module sees in the RF
-// spectrum when the blocks from there arrive, and in between they stay put.
-// Nearer it stays, and the picture shows its spectrum moved by the rest. So
-// nothing jumps while moving: the new spectrum comes when it is there.
+// The dongle as dragged, and no farther than the band fits. The picture moves
+// what it has with the mouse at once, and the dongle follows every FOLLOW ms
+// while it is MIN_MOVE or more from where the mouse wants it, as clearly as the
+// module sees in the RF spectrum when the blocks from there arrive, and in
+// between they stay put. Nearer it stays, and the picture shows its spectrum
+// moved by the rest. So nothing jumps while moving: the new spectrum comes when
+// it is there.
 const FOLLOW = 250, MIN_MOVE = 15000;
 var dongle_desired = null, follow_timer = null;
 
-function tune_at(value) {
+function drag_dongle(freq) {
+	dongle_start = freq;
 	if (!connected)
 		return;
-	const dongle = Math.round(Math.min(Math.max(value.dongle, value.station - station_fit()), value.station + station_fit()));
-	if (value.station != current_freq) {
-		current_freq = value.station;
-		rds.reset();
-		flush_rds_log();
-	}
-	dongle_desired = dongle;
+	dongle_desired = near_band(to_dongle(freq));
 	post_dongle();
-	drag_move();
-}
-
-function drag_move() {
 	if (follow_timer == null)
 		follow();
 }
@@ -305,10 +254,10 @@ function follow() {
 	follow_timer = null;
 	if (dongle_desired == null || !connected)
 		return;
-	const going = freq_next ? freq_next.dongle : dongle_target != null ? dongle_target : dongle_freq;
+	const going = dongle_next != undefined ? dongle_next : dongle_target != null ? dongle_target : dongle_freq;
 	if (Math.abs(dongle_desired - going) < MIN_MOVE)
 		return;
-	move_dongle(current_freq, dongle_desired);
+	move_dongle(dongle_desired);
 	follow_timer = setTimeout(follow, FOLLOW);
 }
 
@@ -318,8 +267,8 @@ function shown_dongle() {
 }
 
 function post_dongle() {
-	const dongle = shown_dongle();
-	post("dongle", { freq: dongle, shift: current_freq - dongle, tuner: dongle_freq, fit: station_fit() });
+	post("dongle", { freq: from_dongle(shown_dongle()),
+		tuner: dongle_freq != null ? from_dongle(dongle_freq) : null, fit: band_fit() });
 	update_view();
 }
 
@@ -330,23 +279,37 @@ var dongle_target = null, data_dongle = null;
 
 function update_view() {
 	const dongle = shown_dongle();
-	wasm.set_view(dongle != null && data_dongle != null ? dongle - data_dongle : 0,
-		dongle != null ? current_freq - dongle : 0);
+	wasm.set_view(dongle != null && data_dongle != null ? Math.round(dongle - data_dongle) : 0,
+		dongle != null ? Math.round(band_freq - dongle) : 0);
 }
 
-// another station, the dongle staying: at once, unless the blocks in flight
-// are still from where the dongle was before
-function set_station(freq) {
+// another correction: the band is somewhere else for the dongle, which stays,
+// unless the band does not fit there any more
+function set_ppm(value) {
+	ppm = value;
+	band_freq = BAND / (1 + ppm * 1e-6);
+	if (!connected || shown_dongle() == null)
+		return;
+	const dongle = near_band(shown_dongle());
+	if (Math.abs(dongle - shown_dongle()) > 1) {
+		dongle_desired = null;
+		move_dongle(dongle);
+	} else if (!freq_busy) {
+		set_band();
+	}
+}
+
+// at once, unless the blocks in flight are still from where the dongle was before
+function set_band() {
 	if (shifts_pending.length) {
-		wasm.move_station(freq - shifts_pending[0].station);
+		wasm.move_band(Math.round(band_freq - shifts_pending[0].band));
 		for (const pending of shifts_pending) {
-			pending.shift = freq - pending.dongle;
-			pending.station = freq;
+			pending.shift = band_freq - pending.dongle;
+			pending.band = band_freq;
 		}
 	} else {
-		module_shift(freq, freq - dongle_freq);
+		module_shift(band_freq, band_freq - dongle_freq);
 	}
-	post("freq", freq);
 	post_dongle();
 }
 
@@ -356,15 +319,15 @@ function set_station(freq) {
 // moves. A move too small to see is taken after as many blocks as are in
 // flight, and two more.
 var shifts_pending = [];
-	// the station the module has, which only starts over for another one,
+	// the band the module has, whose picture only starts over for another one,
 	// not when only the dongle moved beside it
-var module_station = null;
+var module_band = null;
 
-function module_shift(station, shift) {
-	wasm.set_shift(shift);
-	if (station != module_station)
+function module_shift(band, shift) {
+	wasm.set_shift(Math.round(shift));
+	if (band != module_band)
 		wasm.tuned();
-	module_station = station;
+	module_band = band;
 }
 
 function shift_block() {
@@ -377,56 +340,49 @@ function shift_block() {
 		wasm.apply_moves(late), wasm.moves_arrived();
 	for (count += late; count > 0; --count) {
 		const pending = shifts_pending.shift();
-		module_shift(pending.station, pending.shift);
+		module_shift(pending.band, pending.shift);
 		data_dongle = pending.dongle;
 	}
 	update_view();
 }
 
-function move_dongle(freq, dongle) {
+function move_dongle(dongle) {
 	dongle_target = dongle;
-	update_view();
 	post_dongle();
 	if (freq_busy) {
-		freq_next = { freq: freq, dongle: dongle };
+		dongle_next = dongle;
 		return;
 	}
 	freq_busy = true;
 		// announced before tuning, as blocks from there can come before the
 		// driver is done, and corrected for the tuner's rounding after
 	const from = shifts_pending.length ? shifts_pending[shifts_pending.length - 1].dongle : data_dongle;
-	const pending = { dongle: dongle, shift: current_freq - dongle, blocks: transfers + 2, station: current_freq };
+	const pending = { dongle: dongle, shift: band_freq - dongle, blocks: transfers + 2, band: band_freq };
 	shifts_pending.push(pending);
 		// just connected: nothing in flight from elsewhere to wait for
 	if (from == null)
-		module_shift(current_freq, current_freq - dongle);
-	wasm.expect_move(from != null ? dongle - from : 0, current_freq - dongle);
+		module_shift(band_freq, band_freq - dongle);
+	wasm.expect_move(from != null ? Math.round(dongle - from) : 0, Math.round(band_freq - dongle));
 	rtl.setCenterFrequency(dongle)
 		.then(actual => {
 			dongle_freq = actual;
-			if (freq_next == undefined) {
+			if (dongle_next == undefined)
 				dongle_target = actual;
-				update_view();
-			}
 			pending.dongle = actual;
-			pending.shift = pending.station - actual;
+			pending.shift = pending.band - actual;
 				// the blocks in flight count from now, when the tuner is there
 			pending.blocks = transfers + 2;
-			post("freq", current_freq);
 			post_dongle();
 		}, handle_error)
 		.then(() => {
 			freq_busy = false;
-			if (freq_next != undefined) {
-				const next = freq_next;
-				freq_next = undefined;
-				if (Math.abs(current_freq - dongle_freq) <= station_fit() && next.dongle == dongle_freq)
-					set_station(current_freq);
-				else
-					move_dongle(next.freq, next.dongle);
-			} else if (connected && pending.station != current_freq) {
-					// another station within the band while the dongle moved
-				set_station(current_freq);
+			if (dongle_next != undefined) {
+				const next = dongle_next;
+				dongle_next = undefined;
+				move_dongle(next);
+			} else if (connected && dongle_freq != null && pending.band != band_freq) {
+					// another correction while the dongle moved
+				set_band();
 			}
 		});
 }
@@ -528,12 +484,12 @@ function record_iq(seconds) {
 		return;
 	const blocks = Math.ceil(seconds * sample_rate * 2 / input.length);
 	recording = { data: new Uint8Array(blocks * input.length), pos: 0,
-		freq: dongle_freq, gain: gains[agc_index], changed: false };
+		freq: from_dongle(dongle_freq), tuned: dongle_freq, gain: gains[agc_index], changed: false };
 }
 
 function record() {
 	const r = recording;
-	if (r.freq != dongle_freq)
+	if (r.tuned != dongle_freq)
 		r.changed = true;
 	if (gains[agc_index] != r.gain)
 		r.changed = true;
@@ -590,35 +546,21 @@ const handlers = {
 	init: init,
 	connect: connect,
 	disconnect: disconnect,
-	tune: tune,
-	slide: slide,
-	tune_dongle: tune_dongle,
-	tune_at: tune_at,
+	dongle: tune_dongle,
+	drag: drag_dongle,
+	ppm: set_ppm,
 	gain: gain,
-	log: on => { log_on = on; if (!on) rds_log.length = 0; },
 		// where the automatic gain starts, as found on the last visit
 	agc_start: index => { if (index >= 0 && index < gains.length) agc_index = index; },
-		// tuned to where the automatic gain was found before: start from there
-	agc_jump: index => {
-		if (!agc || !connected || index < 0 || index >= gains.length || index == agc_index)
-			return;
-		agc_index = index;
-		agc_reset();
-		set_gain(index);
-		post("agc", index);
-	},
 	record: record_iq,
-	type: v => {
-		wasm.change_type(v);
-			// another bandwidth: another margin to the edge
-		if (connected && dongle_freq != null)
-			post_dongle();
-	},
-	region: v => wasm.change_region(v),
+	squelch: v => wasm.change_squelch(v),
+	channels: v => wasm.change_channels(v),
+	mix: v => wasm.change_mix(v),
+	spread: v => wasm.change_spread(v),
 	color: v => wasm.change_color(v),
 	rainbow: () => wasm.toggle_rainbow(),
 	rf_top: v => wasm.change_rf_top(v),
-	mpx_top: v => wasm.change_mpx_top(v)
+	band_top: v => wasm.change_band_top(v)
 };
 
 onmessage = e => {
