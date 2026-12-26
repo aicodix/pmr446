@@ -18,10 +18,19 @@ Supported tuners: Elonics E4000 and Rafael Micro R820T.
 - The squelch is in dB of the carrier over the noise in the channel, so it does
   not depend on the gain. At zero all channels are open.
 
+## The gain
+
+It is set by hand. An automatic one, as webfm has, climbs all the way up while the
+band is silent, and then a radio nearby overloads the dongle. Higher hears weaker
+radios, but a strong one must not clip: the I/Q picture should stay a round cloud
+or circle, without flat sides. If one radio opens other channels too, lower the
+gain.
+
 ## The crystal
 
-At 446 MHz, 28 ppm are a whole channel, and many dongles are off by more. So the
-first time:
+At 446 MHz, 28 ppm are a whole channel, and many dongles are off by more. Those
+with a TCXO are good to 1 ppm or so and need nothing. For the others, the first
+time:
 
 1. Send on a known channel with a radio of your own.
 2. Change the ppm until the signal is in that channel in the picture of the band.

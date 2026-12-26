@@ -22,6 +22,8 @@ var connected = false;
 var session = 0;
 var info_count = 0;
 var gains = [];
+	// the index in there of the gain set last
+var gain_now = 0;
 	// a recording of the raw samples, as rtl_sdr writes them: 8-bit I and Q
 var recording;
 
@@ -88,8 +90,6 @@ function feed(id) {
 			input.set(new Uint8Array(buf, 0, Math.min(buf.byteLength, input.length)));
 			if (recording)
 				record();
-			if (agc)
-				measure();
 			shift_block();
 			wasm.process_input();
 			send_audio();
@@ -154,7 +154,6 @@ function connect(manual) {
 					post("connected", true);
 					move_dongle(near_band(to_dongle(dongle_start)));
 					gains = rtl.getGains();
-					agc_index = gains.length >> 1;
 					post("gains", gains);
 					const id = ++session;
 					for (let i = 0; i < transfers; ++i)
@@ -387,111 +386,19 @@ function move_dongle(dongle) {
 		});
 }
 
-// The tuner AGC only protects the tuner and nothing watches the ADC,
-// so we look for clipped samples and adjust the manual gain ourselves:
-// one step down while it clips, one step up only after a long calm,
-// and never back to a gain that clipped recently, as the gain table is
-// only a guess for the real tuner.
-const agc_window = 4;		// blocks per measurement
-const agc_limit = 115;		// the highest level allowed after a step up, of 127.5
-const agc_share = 1e-3;		// the share of samples that may clip, and that the level ignores
-const agc_calm = 5000;		// ms without clipping before a step up
-const agc_quick = 1000;		// the same with at least 12 dB of headroom
-const agc_memory = 60000;	// ms a gain that clipped stays out of reach
-var agc = false;
-var agc_index = 0;
-var agc_blocks = 0;
-var agc_clips = 0;
-var agc_peak = 0;
-	// the distance of each byte from the middle, and how many samples had it,
-	// so the level is the 99.9th percentile and not a single outlier
-const agc_distance = Uint8Array.from({length: 256}, (_, v) => Math.abs(2 * v - 255) >> 1);
-const agc_histogram = new Uint32Array(128);
-var agc_hold = 0;
-var agc_clipping = 0;
-var agc_calm_since = 0;
-var agc_recent = [];	// the peaks of the measurements since the last change, with their time
-var agc_clipped = [];
-
-function agc_reset() {
-	agc_blocks = agc_clips = agc_peak = agc_clipping = 0;
-	agc_histogram.fill(0);
-	agc_recent = [];
-		// skip the data still in flight with the old gain
-	agc_hold = transfers + 2;
-	agc_calm_since = performance.now();
-}
-
-function measure() {
-	if (agc_hold > 0) {
-		--agc_hold;
-		return;
-	}
-	for (let i = 0; i < input.length; ++i)
-		++agc_histogram[agc_distance[input[i]]];
-	if (++agc_blocks < agc_window)
-		return;
-	const now = performance.now();
-	const samples = agc_blocks * input.length;
-		// samples at 0 or 255 have the largest distance
-	agc_clips = agc_histogram[127];
-		// the 99.9th percentile: the distance that only 0.1% of the samples exceed
-	let above = 0, level = 127;
-	while (level > 0 && above + agc_histogram[level] <= samples * agc_share)
-		above += agc_histogram[level--];
-	agc_peak = level + 0.5;
-	agc_histogram.fill(0);
-		// 0.1% of the samples, as an overloaded ADC clips many more,
-		// while a burst of interference clips a few, whatever the gain
-	const clipped = agc_clips > samples * agc_share;
-	let index = agc_index;
-	if (clipped) {
-		agc_calm_since = now;
-			// twice in a row, so a single burst of interference doesn't count
-		if (++agc_clipping >= 2) {
-			agc_clipped[index] = now;
-			--index;
-		}
-	} else {
-		agc_clipping = 0;
-		agc_recent.push([now, agc_peak]);
-		while (agc_recent[0][0] < now - agc_calm)
-			agc_recent.shift();
-		const highest = ms => Math.max(...agc_recent.filter(([t]) => t >= now - ms).map(([, p]) => p));
-			// the highest level of the last second, or of the last five
-		const quick = highest(agc_quick) < agc_limit / 4;
-		const calm = quick ? agc_quick : agc_calm;
-		const next = index + 1;
-		const peak = highest(calm) * Math.pow(10, (gains[next] - gains[index]) / 20);
-			// a gain that clipped recently is out of reach, unless the signal is
-			// more than 6 dB weaker since, as then that clipping says nothing
-		const blocked = now - agc_clipped[next] < agc_memory && peak >= agc_limit / 2;
-		if (next < gains.length && now - agc_calm_since >= calm && !blocked && peak < agc_limit)
-			index = next;
-	}
-	agc_blocks = agc_clips = agc_peak = 0;
-	index = Math.min(Math.max(index, 0), gains.length - 1);
-	if (index != agc_index) {
-		agc_index = index;
-		agc_reset();
-		set_gain(index);
-		post("agc", index);
-	}
-}
-
 function record_iq(seconds) {
 	if (!connected || recording)
 		return;
 	const blocks = Math.ceil(seconds * sample_rate * 2 / input.length);
 	recording = { data: new Uint8Array(blocks * input.length), pos: 0,
-		freq: from_dongle(dongle_freq), tuned: dongle_freq, gain: gains[agc_index], changed: false };
+		freq: from_dongle(dongle_freq), tuned: dongle_freq, gain: gains[gain_now], changed: false };
 }
 
 function record() {
 	const r = recording;
 	if (r.tuned != dongle_freq)
 		r.changed = true;
-	if (gains[agc_index] != r.gain)
+	if (gains[gain_now] != r.gain)
 		r.changed = true;
 	r.data.set(input, r.pos);
 	r.pos += input.length;
@@ -501,28 +408,13 @@ function record() {
 	postMessage({ type: "iq", value: { data: r.data, freq: r.freq, gain: r.gain, changed: r.changed } }, [r.data.buffer]);
 }
 
-// negative index means auto gain
-function gain(index) {
-	agc = index < 0;
-	if (!connected)
-		return;
-	if (agc) {
-		agc_clipped = [];
-		agc_reset();
-		post("agc", agc_index);
-		index = agc_index;
-	} else {
-		agc_index = index;
-	}
-	set_gain(index);
-}
-
 var gain_busy = false;
 var gain_next;
 
 function set_gain(index) {
 	if (!connected)
 		return;
+	gain_now = index;
 	if (gain_busy) {
 		gain_next = index;
 		return;
@@ -549,9 +441,7 @@ const handlers = {
 	dongle: tune_dongle,
 	drag: drag_dongle,
 	ppm: set_ppm,
-	gain: gain,
-		// where the automatic gain starts, as found on the last visit
-	agc_start: index => { if (index >= 0 && index < gains.length) agc_index = index; },
+	gain: set_gain,
 	record: record_iq,
 	squelch: v => wasm.change_squelch(v),
 	channels: v => wasm.change_channels(v),

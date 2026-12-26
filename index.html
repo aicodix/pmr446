@@ -57,7 +57,7 @@ on a computer or an Android device.
 <legend>Receiver</legend>
 <button id="device-toggle" onclick="toggle_device(this);">Connect</button>
 <button id="status-bar" disabled>Not connected</button>
-<button id="record" onclick="record_iq()" disabled title="save 5 seconds of the raw samples, 8-bit I and Q at 2.4 MHz, as rtl_sdr writes them; the name of the file has the frequency and the gain, and &quot;changed&quot; if the automatic gain stepped meanwhile">record IQ</button>
+<button id="record" onclick="record_iq()" disabled title="save 5 seconds of the raw samples, 8-bit I and Q at 2.4 MHz, as rtl_sdr writes them; the name of the file has the frequency and the gain, and &quot;changed&quot; if you moved the gain or the dongle meanwhile">record IQ</button>
 </fieldset>
 <fieldset>
 <legend>Listen</legend>
@@ -86,8 +86,7 @@ on a computer or an Android device.
 </fieldset>
 <fieldset>
 <legend>Gain</legend>
-<label><input type="checkbox" id="gain-auto" autocomplete="off" onchange="change_gain()" checked disabled>auto</label>
-<input type="range" id="gain-slider" autocomplete="off" min="0" max="0" step="1" oninput="manual_gain()" disabled>
+<input type="range" id="gain-slider" autocomplete="off" min="0" max="0" step="1" oninput="change_gain()" disabled title="as high as the I/Q picture stays a round cloud: flat sides mean a strong station clips, and then other channels open too">
 <span id="gain-value"></span>
 </fieldset>
 <fieldset>
@@ -202,9 +201,6 @@ function on_message(e) {
 	case "gains":
 		init_gain(msg.value);
 		break;
-	case "agc":
-		show_agc(msg.value);
-		break;
 	case "iq":
 		save_iq(msg.value);
 		break;
@@ -212,7 +208,6 @@ function on_message(e) {
 		connected = msg.value;
 		document.getElementById("device-toggle").textContent = connected ? "Disconnect" : "Connect";
 		document.getElementById("gain-slider").disabled = !connected;
-		document.getElementById("gain-auto").disabled = !connected;
 		document.getElementById("record").disabled = !connected;
 		document.getElementById("dongle-input").disabled = !connected;
 		document.getElementById("record").textContent = "record IQ";
@@ -484,8 +479,7 @@ axis("band-axis", Array.from({ length: CHANNELS }, (_, i) => [0.5 + (channel_fre
 var gains = [];
 
 // the settings kept across reloads: the gain by dB, not by index, so it fits
-// another tuner too, as manual and as the automatic gain found last, so it
-// starts where it was instead of searching again
+// another tuner too
 const SETTINGS = "pmr446-settings", SETTINGS_VERSION = 1;
 var settings = { v: SETTINGS_VERSION };
 
@@ -497,8 +491,6 @@ function load_settings() {
 	} catch (e) {
 		settings = { v: SETTINGS_VERSION };
 	}
-	if (settings.auto != undefined)
-		document.getElementById("gain-auto").checked = settings.auto;
 	if (settings.squelch != undefined)
 		document.getElementById("squelch").value = settings.squelch;
 	if (settings.mix != undefined)
@@ -539,30 +531,14 @@ function init_gain(list) {
 	slider.max = gains.length - 1;
 		// keep the gain when changing to another tuner, or from the last visit
 	slider.value = last == undefined ? gains.length >> 1 : gain_index(last);
-	if (settings.agc != undefined)
-		send("agc_start", gain_index(settings.agc));
 	change_gain();
 }
 
 function change_gain() {
-	let auto = document.getElementById("gain-auto").checked;
-	let index = Number(document.getElementById("gain-slider").value);
-	document.getElementById("gain-value").textContent = auto ? "auto" : gains[index] + " dB";
-	send("gain", auto ? -1 : index);
-	save_settings(auto ? { auto: true } : { auto: false, gain: gains[index] });
-}
-
-function show_agc(index) {
-	if (!document.getElementById("gain-auto").checked)
-		return;
-	document.getElementById("gain-slider").value = index;
-	document.getElementById("gain-value").textContent = "auto, " + gains[index] + " dB";
-	save_settings({ agc: gains[index] });
-}
-
-function manual_gain() {
-	document.getElementById("gain-auto").checked = false;
-	change_gain();
+	const index = Number(document.getElementById("gain-slider").value);
+	document.getElementById("gain-value").textContent = gains[index] + " dB";
+	send("gain", index);
+	save_settings({ gain: gains[index] });
 }
 
 // Dragging the RF spectrum or its waterfall moves the dongle, and what is in there
