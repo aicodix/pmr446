@@ -46,8 +46,11 @@ Radios are off by up to 1 kHz themselves, about 2 ppm.
 
 ## Where the dongle is
 
-The dongle starts in the middle of the band, at 446.1 MHz, on the border of
-channels 8 and 9. Its DC would look like a carrier there and is taken out. Drag the
+With an R820T, the dongle starts in the middle of the band, at 446.1 MHz, on the
+border of channels 8 and 9. Its DC would look like a carrier there and is taken out.
+An E4000 is also noisy around its middle, which made channels 8 and 9 deaf by 3 dB,
+so it starts 500 kHz below, at 445.6 MHz. If you moved the dongle before, it stays
+where you put it, until you reset to defaults. Drag the
 RF spectrum or type a frequency to move it, as far as the band is still in there,
 up to 1.08 MHz to either side. A strong station can make products in the tuner
 that land in a channel, and somewhere else they fall elsewhere. Less gain helps

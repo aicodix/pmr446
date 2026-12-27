@@ -153,7 +153,7 @@ function connect(manual) {
 				.then(() => {
 					connected = true;
 					post("connected", true);
-					move_dongle(near_band(to_dongle(dongle_start)));
+					move_dongle(near_band(to_dongle(start_place())));
 					gains = rtl.getGains();
 					post("gains", gains);
 					const id = ++session;
@@ -193,8 +193,9 @@ if (navigator.usb) {
 
 // The band stays, PMR446 around its middle, and only the dongle moves: the module
 // takes the channels from where they are in the dongle's 2.4 MHz. So the dongle can
-// be anywhere near, as long as all of the band is in there. It starts in the
-// middle of the band, on the border of channels 8 and 9.
+// be anywhere near, as long as all of the band is in there. Unless the page says
+// where, it starts in the middle of the band, on the border of channels 8 and 9,
+// or below the band for a tuner that is noisy around its own middle.
 const BAND = 446100000;
 
 // The crystal of the dongle is off by some parts per million, and at 446 MHz
@@ -218,16 +219,23 @@ function near_band(dongle) {
 var freq_busy = false;
 var dongle_next;
 var dongle_freq = null;
-	// where to go when connecting, the true frequency
-var dongle_start = BAND;
+	// where to go when connecting, the true frequency, or null for the best place
+var dongle_start = null;
+const NOISY_MIDDLE = 500000;
 
-// typed: there at once, however small the move
+function start_place() {
+	if (dongle_start != null)
+		return dongle_start;
+	return rtl.isZeroIF() ? BAND - NOISY_MIDDLE : BAND;
+}
+
+// typed: there at once, however small the move, or null for the best place
 function tune_dongle(freq) {
 	dongle_start = freq;
 	if (!connected)
 		return;
 	dongle_desired = null;
-	move_dongle(near_band(to_dongle(freq)));
+	move_dongle(near_band(to_dongle(start_place())));
 }
 
 // The dongle as dragged, and no farther than the band fits. The picture moves

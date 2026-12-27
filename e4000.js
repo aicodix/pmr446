@@ -190,6 +190,11 @@ function E4000(i2c) {
 			.then(() => i2c.writeRegMask(E4K_REG_AGC11, 0, 0x7));
 	}
 
+	// the mixer goes right to zero, so its flicker noise is around the middle
+	function isZeroIF() {
+		return true;
+	}
+
 	function getGains() {
 		return GAIN_SETTINGS.map(e => e.GAIN);
 	}
@@ -206,6 +211,7 @@ function E4000(i2c) {
 
 	return {
 		getName: getName,
+		isZeroIF: isZeroIF,
 		powerUp: powerUp,
 		shutDown: shutDown,
 		setFrequency: setFrequency,

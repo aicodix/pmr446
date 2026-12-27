@@ -199,6 +199,10 @@ function R820T(i2c) {
 		return list;
 	}
 
+	function isZeroIF() {
+		return false;
+	}
+
 	function getGains() {
 		return GAIN_SETTINGS.map(e => e.GAIN);
 	}
@@ -359,6 +363,7 @@ function R820T(i2c) {
 
 	return {
 		getName: getName,
+		isZeroIF: isZeroIF,
 		powerUp: powerUp,
 		shutDown: shutDown,
 		setFrequency: setFrequency,

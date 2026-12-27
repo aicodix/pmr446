@@ -202,6 +202,10 @@ function RTL2832U(usb) {
 			.then(actual => actual - int_freq);
 	}
 
+	function isZeroIF() {
+		return tuner.isZeroIF();
+	}
+
 	function getGains() {
 		return tuner.getGains();
 	}
@@ -352,6 +356,7 @@ function RTL2832U(usb) {
 		shutDown: shutDown,
 		setSampleRate: setSampleRate,
 		setCenterFrequency: setCenterFrequency,
+		isZeroIF: isZeroIF,
 		getGains: getGains,
 		setAutoGain: setAutoGain,
 		setManualGain: setManualGain,
