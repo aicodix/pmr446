@@ -67,15 +67,17 @@ half of its carrier or more is what is left in the bin of the DC.
 ### The noise around the DC
 
 The E4000 mixes right down to zero, and there is the flicker noise of its mixer and
-of all that comes after. In a recording at 446.1 MHz and 42 dB of gain, without a
-station, it is over the noise at 400 kHz by:
+of all that comes after. In recordings at 446.1 MHz, an E4000 at 42 dB of gain and an
+R820T at 49.6 dB, the noise is over that at 400 kHz by:
 
-| 300 Hz | 2 kHz | 5 kHz | 10 kHz | 40 kHz | 100 kHz | 200 kHz |
+| | 2 kHz | 5 kHz | 10 kHz | 40 kHz | 100 kHz | 200 kHz |
 |---|---|---|---|---|---|---|
-| 12 dB | 6.4 dB | 4.0 dB | 3.2 dB | 2.2 dB | 1.6 dB | 1.1 dB |
+| E4000 | 6.4 dB | 4.0 dB | 3.2 dB | 2.2 dB | 1.6 dB | 1.1 dB |
+| R820T | 0.9 dB | 0.8 dB | 1.0 dB | 0.8 dB | 0.6 dB | 0.3 dB |
 
-Below 100 Hz the DC cancellation of the RTL2832U takes it out. This is noise and no
-line, so unlike the DC, nothing can be subtracted. With the dongle in the middle of
+With the E4000 it goes on up to 12 dB at 300 Hz, and below 100 Hz the DC cancellation of
+the RTL2832U takes it out. This is noise and no line, so unlike the DC, nothing can be
+subtracted. With the dongle in the middle of
 the band, a carrier in channels 8 and 9 has 3.2 dB less over the noise than in 5 and
 12. Moving the edge of the filter 1 kHz away from the DC gives back only 1.4 dB, and
 a loud voice 1 kHz off looks 8 dB worse to the squelch.
@@ -83,8 +85,12 @@ a loud voice 1 kHz off looks 8 dB worse to the squelch.
 So an E4000 starts 500 kHz below the middle of the band, where all channels are within
 0.4 dB. Farther out the noise falls faster, 1.8 dB below that at 400 kHz by 800 kHz and
 6.4 dB by 1 MHz, but that looks like the filter of the tuner, which takes the stations
-down as well. An R820T has its middle at an IF of 3.57 MHz, not at zero, and starts in
-the middle of the band.
+down as well.
+
+An R820T has its middle at an IF of 3.57 MHz, not at zero, and starts in the middle of
+the band. There, channels 8 and 9 are as good as the others, within 0.5 dB, and 500 kHz
+away would give only 0.5 dB more. Even at 49.6 dB, all of its gain, the noise is only
+0.8 steps of the ADC, so weak radios need the gain high.
 
 ### Pictures
 
